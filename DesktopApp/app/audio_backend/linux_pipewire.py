@@ -1,0 +1,240 @@
+"""
+Primary Ubuntu virtual microphone backend using native PipeWire (zero sudo, zero kernel module).
+
+Creates a single clean virtual microphone node via support.null-audio-sink with
+media.class=Audio/Source/Virtual (so it appears under Microphones in Chrome, Meet, Zoom,
+Discord, OBS, and Ubuntu Sound Settings WITHOUT creating a fake speaker output sink!).
+
+Streams raw s16le mono PCM via an isolated pw-cat feeder (--target=0, node.autoconnect=false)
+explicitly linked into <source>:input_MONO via pw-link — ensuring phone audio never leaks
+to the user's speakers even momentarily. On stop() or process exit, both the feeder and the
+virtual microphone node are cleanly destroyed.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+
+from .base import VirtualMicBackend
+
+
+def is_pipewire_available() -> bool:
+    for tool in ("pw-cli", "pw-cat", "pw-link", "pw-dump"):
+        if shutil.which(tool) is None:
+            return False
+    try:
+        res = subprocess.run(
+            ["pw-cli", "info", "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+class LinuxPipeWireBackend(VirtualMicBackend):
+    name = "pipewire"
+
+    def __init__(self, display_name: str = "Virtual Mic (Phone)"):
+        self._display_name = display_name
+        self._pid = os.getpid()
+        self._suffix = f"{self._pid}_{int(time.time() * 1000) % 100000}"
+        self._source_node_name = f"virtualmic_source_{self._suffix}"
+        self._feeder_node_name = f"virtualmic_feeder_{self._suffix}"
+        self._source_node_id: int | None = None
+        self._player_proc: subprocess.Popen | None = None
+        self._sample_rate = 16000
+        self._lock = threading.Lock()
+        self._running = False
+        atexit.register(self.stop)
+
+    @property
+    def source_node_name(self) -> str:
+        return self._source_node_name
+
+    @property
+    def virtual_device_name(self) -> str:
+        return self._display_name
+
+    def start(self, sample_rate: int = 16000) -> None:
+        with self._lock:
+            self._stop_locked()
+            self._sample_rate = int(sample_rate)
+
+            props = (
+                "{ "
+                "factory.name=support.null-audio-sink "
+                f"node.name={self._source_node_name} "
+                f'node.description="{self._display_name}" '
+                "media.class=Audio/Source/Virtual "
+                "object.linger=1 "
+                "audio.position=[MONO] "
+                "monitor.channel-volumes=true "
+                "media.role=Communication "
+                "}"
+            )
+            res = subprocess.run(
+                ["pw-cli", "create-node", "adapter", props],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode != 0:
+                err = res.stderr.decode("utf-8", errors="ignore").strip()
+                raise RuntimeError(f"Failed to create PipeWire virtual mic node: {err}")
+
+            node_id = self._wait_for_node_id(self._source_node_name, timeout_sec=2.5)
+            if node_id is None:
+                raise RuntimeError(f"PipeWire node '{self._source_node_name}' did not appear.")
+            self._source_node_id = node_id
+
+            self._start_player_locked(self._sample_rate)
+            self._running = True
+
+    def _wait_for_node_id(self, node_name: str, timeout_sec: float = 2.5) -> int | None:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                raw = subprocess.check_output(["pw-dump"], stderr=subprocess.DEVNULL, timeout=1.5)
+                for obj in json.loads(raw):
+                    if obj.get("type") != "PipeWire:Interface:Node":
+                        continue
+                    props = obj.get("info", {}).get("props", {})
+                    if props.get("node.name") == node_name:
+                        return int(obj["id"])
+            except Exception:
+                pass
+            time.sleep(0.06)
+        return None
+
+    def _start_player_locked(self, sample_rate: int) -> None:
+        self._player_proc = subprocess.Popen(
+            [
+                "pw-cat",
+                "--playback",
+                "--raw",
+                "--format=s16",
+                f"--rate={sample_rate}",
+                "--channels=1",
+                "--channel-map=MONO",
+                "--latency=20ms",
+                "--media-role=Communication",
+                "--target=0",
+                "-P",
+                f"{{ node.name={self._feeder_node_name} node.autoconnect=false }}",
+                "-",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            start_new_session=True,
+        )
+
+        # Wait briefly for feeder port and link it straight into <source>:input_MONO
+        feeder_port = f"{self._feeder_node_name}:output_MONO"
+        target_port = f"{self._source_node_name}:input_MONO"
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if self._player_proc.poll() is not None:
+                break
+            try:
+                out_ports = subprocess.check_output(
+                    ["pw-link", "-o"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.0,
+                )
+                if feeder_port in out_ports:
+                    link_res = subprocess.run(
+                        ["pw-link", feeder_port, target_port],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    if link_res.returncode == 0:
+                        return
+            except Exception:
+                pass
+            time.sleep(0.05)
+
+    def write_pcm(self, pcm_s16le_mono: bytes) -> None:
+        if not pcm_s16le_mono:
+            return
+        with self._lock:
+            if not self._running or not self._player_proc or not self._player_proc.stdin:
+                return
+            if self._player_proc.poll() is not None:
+                self._start_player_locked(self._sample_rate)
+            try:
+                self._player_proc.stdin.write(pcm_s16le_mono)
+            except (BrokenPipeError, OSError):
+                self._terminate_proc(self._player_proc)
+                self._player_proc = None
+                try:
+                    self._start_player_locked(self._sample_rate)
+                except Exception:
+                    pass
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
+        self._running = False
+        self._terminate_proc(self._player_proc)
+        self._player_proc = None
+
+        if self._source_node_id is not None:
+            try:
+                subprocess.run(
+                    ["pw-cli", "destroy", str(self._source_node_id)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+            self._source_node_id = None
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return (
+                self._running
+                and self._source_node_id is not None
+                and self._player_proc is not None
+                and self._player_proc.poll() is None
+            )

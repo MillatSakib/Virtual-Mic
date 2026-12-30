@@ -1,0 +1,13 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="Base.Theme.VirtualMic" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/vm_blue</item>
+        <item name="colorSecondary">@color/vm_cyan</item>
+        <item name="android:windowBackground">@color/vm_bg</item>
+        <item name="colorSurface">@color/vm_surface</item>
+        <item name="colorOnSurface">@color/vm_text_primary</item>
+        <item name="android:statusBarColor">@color/vm_bg</item>
+        <item name="android:navigationBarColor">@color/vm_bg</item>
+    </style>
+
+    <style name="Theme.VirtualMic" parent="Base.Theme.VirtualMic" />
+</resources>

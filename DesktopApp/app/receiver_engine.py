@@ -1,0 +1,325 @@
+"""Core headless audio receiver engine: connects socket, jitter buffer, DSP, and virtual mic backend."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import threading
+import time
+from typing import Callable
+
+from .audio_backend import create_backend
+from .audio_backend.base import VirtualMicBackend
+from .audio_dsp import AudioProcessor
+from .config import AppConfig
+from .jitter_buffer import AdaptiveJitterBuffer, JitterStats
+from .protocol import CODEC_PCM_S16LE_MONO, parse_audio_frame
+from .socket_client import DesktopSocketClient
+
+
+@dataclass
+class ReceiverSnapshot:
+    connected: bool = False
+    streaming: bool = False
+    publisher_name: str = ""
+    publisher_platform: str = ""
+    publisher_device_id: str = ""
+    sample_rate: int = 16000
+    rtt_ms: int = 0
+    vu_level: float = 0.0
+    backend_name: str = ""
+    virtual_device_name: str = ""
+    desktop_count: int = 0
+    mobile_count: int = 0
+    desktops: list[dict] = field(default_factory=list)
+    mobiles: list[dict] = field(default_factory=list)
+    all_devices: list[dict] = field(default_factory=list)
+    jitter: JitterStats | None = None
+    last_error: str = ""
+
+
+class ReceiverEngine:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        on_snapshot: Callable[[ReceiverSnapshot], None] | None = None,
+        on_auth_lost: Callable[[str], None] | None = None,
+        on_log: Callable[[str], None] | None = None,
+    ):
+        self.cfg = cfg
+        self.on_snapshot = on_snapshot
+        self.on_auth_lost = on_auth_lost or (lambda _m: None)
+        self.on_log = on_log or (lambda _m: None)
+
+        self.jitter = AdaptiveJitterBuffer(target_ms=cfg.jitter_target_ms, sample_rate=16000)
+        self.dsp = AudioProcessor(
+            gain_percent=cfg.gain_percent,
+            noise_gate_enabled=cfg.noise_gate_enabled,
+            noise_gate_threshold=cfg.noise_gate_threshold,
+        )
+
+        self._backend: VirtualMicBackend | None = None
+        self._socket: DesktopSocketClient | None = None
+        self._sample_rate = 16000
+        self._connected = False
+        self._streaming = False
+        self._publisher_name = ""
+        self._publisher_platform = ""
+        self._publisher_device_id = ""
+        self._desktop_count = 0
+        self._mobile_count = 0
+        self._desktops: list[dict] = []
+        self._mobiles: list[dict] = []
+        self._all_devices: list[dict] = []
+        self._rtt_ms = 0
+        self._vu_level = 0.0
+        self._last_error = ""
+        self._running = False
+        self._stop_event = threading.Event()
+        self._playout_thread: threading.Thread | None = None
+        self._stats_thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
+        self._audio_tap_lock = threading.Lock()
+        self._audio_tap: Callable[[bytes, int], None] | None = None
+
+    def set_audio_tap(self, callback: Callable[[bytes, int], None] | None) -> None:
+        """Attach/detach a live PCM listener (used by Whisper dictation)."""
+        with self._audio_tap_lock:
+            self._audio_tap = callback
+
+    def is_streaming_live(self) -> bool:
+        return bool(self._connected and self._streaming)
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._stop_event.clear()
+        self._running = True
+        self._last_error = ""
+
+        try:
+            self._backend = create_backend(
+                preferred=self.cfg.backend,
+                windows_output_device=self.cfg.windows_output_device,
+            )
+            self._backend.start(sample_rate=self._sample_rate)
+            self.on_log(f"Virtual mic ready: {self._backend.virtual_device_name} ({self._backend.name})")
+        except Exception as exc:
+            self._last_error = str(exc)
+            self.on_log(f"Audio backend error: {exc}")
+
+        self._playout_thread = threading.Thread(target=self._playout_loop, name="vmic-playout", daemon=True)
+        self._playout_thread.start()
+
+        self._socket = DesktopSocketClient(
+            cfg=self.cfg,
+            on_connected=self._on_connected,
+            on_stream_state=self._on_stream_state,
+            on_stream_start=self._on_stream_start,
+            on_stream_stop=self._on_stream_stop,
+            on_audio_frame=self._on_audio_frame,
+            on_rtt_ms=self._on_rtt_ms,
+            on_auth_lost=self.on_auth_lost,
+            on_log=self.on_log,
+        )
+        self._socket.start()
+
+        self._stats_thread = threading.Thread(target=self._stats_loop, name="vmic-stats", daemon=True)
+        self._stats_thread.start()
+        self._emit_snapshot()
+
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        self._stop_event.set()
+        if self._socket is not None:
+            self._socket.stop()
+            self._socket = None
+        if self._playout_thread is not None:
+            self._playout_thread.join(timeout=1.5)
+            self._playout_thread = None
+        if self._backend is not None:
+            self._backend.stop()
+            self._backend = None
+        self.jitter.reset()
+        self._connected = False
+        self._streaming = False
+        self._vu_level = 0.0
+        self._emit_snapshot()
+
+    def set_sample_rate(self, sample_rate: int) -> None:
+        if sample_rate not in (16000, 24000, 48000):
+            return
+        with self._state_lock:
+            if sample_rate == self._sample_rate:
+                return
+            self._sample_rate = sample_rate
+            self.jitter.set_sample_rate(sample_rate)
+            if self._backend is not None:
+                try:
+                    self._backend.start(sample_rate=sample_rate)
+                    self.on_log(f"Switched virtual mic sample rate to {sample_rate} Hz")
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    self.on_log(f"Sample rate switch error: {exc}")
+
+    def set_gain(self, percent: int) -> None:
+        self.cfg.gain_percent = max(0, min(200, int(percent)))
+        self.dsp.gain_percent = self.cfg.gain_percent
+
+    def set_muted(self, muted: bool) -> None:
+        self.dsp.muted = bool(muted)
+
+    def set_noise_gate(self, enabled: bool) -> None:
+        self.cfg.noise_gate_enabled = bool(enabled)
+        self.dsp.noise_gate_enabled = self.cfg.noise_gate_enabled
+
+    def set_jitter_target_ms(self, target_ms: int) -> None:
+        self.cfg.jitter_target_ms = max(20, min(200, int(target_ms)))
+        self.jitter.set_target_ms(self.cfg.jitter_target_ms)
+
+    def _on_connected(self, connected: bool) -> None:
+        self._connected = connected
+        if not connected:
+            self._streaming = False
+            self._publisher_name = ""
+            self._publisher_platform = ""
+            self._publisher_device_id = ""
+            self._desktops = []
+            self._mobiles = []
+            self._desktop_count = 0
+            self._mobile_count = 0
+            self.jitter.reset()
+        self._emit_snapshot()
+
+    def _on_stream_state(self, state: dict) -> None:
+        desktops = state.get("desktops")
+        mobiles = state.get("mobiles")
+        all_devs = state.get("allDevices")
+        self._desktops = list(desktops) if isinstance(desktops, list) else []
+        self._mobiles = list(mobiles) if isinstance(mobiles, list) else []
+        if isinstance(all_devs, list):
+            self._all_devices = list(all_devs)
+        self._desktop_count = int(state.get("desktopCount", len(self._desktops)))
+        self._mobile_count = int(state.get("mobileCount", len(self._mobiles)))
+        pub = state.get("publisher")
+        if state.get("streaming") and isinstance(pub, dict):
+            self._streaming = True
+            self._publisher_name = str(pub.get("deviceName", "Mobile"))
+            self._publisher_platform = str(pub.get("platform", "android"))
+            self._publisher_device_id = str(pub.get("deviceId", ""))
+            sr = int(pub.get("sampleRate", 16000))
+            self.set_sample_rate(sr)
+        else:
+            self._streaming = False
+            self._publisher_name = ""
+            self._publisher_platform = ""
+            self._publisher_device_id = ""
+            self.jitter.reset()
+        self._emit_snapshot()
+
+    def _on_stream_start(self, data: dict) -> None:
+        self._streaming = True
+        self._publisher_name = str(data.get("deviceName", "Mobile"))
+        self._publisher_platform = str(data.get("platform", "android"))
+        self._publisher_device_id = str(data.get("deviceId", ""))
+        sr = int(data.get("sampleRate", 16000))
+        self.jitter.reset()
+        self.set_sample_rate(sr)
+        self.on_log(f"Stream started from {self._publisher_name} ({sr} Hz mono)")
+        self._emit_snapshot()
+
+    def _on_stream_stop(self, data: dict) -> None:
+        self._streaming = False
+        self._publisher_name = ""
+        self._publisher_platform = ""
+        self._publisher_device_id = ""
+        self.jitter.reset()
+        self.on_log(f"Stream stopped ({data.get('reason', 'unknown')})")
+        self._emit_snapshot()
+
+    def _on_audio_frame(self, raw: bytes) -> None:
+        frame = parse_audio_frame(raw)
+        if frame is None:
+            return
+        if frame.codec != CODEC_PCM_S16LE_MONO:
+            return
+        if frame.sample_rate != self._sample_rate:
+            self.set_sample_rate(frame.sample_rate)
+        if frame.is_muted:
+            self.jitter.push(bytes(len(frame.payload)), seq=frame.seq)
+        else:
+            self.jitter.push(frame.payload, seq=frame.seq)
+        if not self._streaming:
+            self._streaming = True
+
+    def _on_rtt_ms(self, rtt: int) -> None:
+        self._rtt_ms = rtt
+
+    def _playout_loop(self) -> None:
+        """
+        Steady 20 ms paced playout loop writing into the virtual microphone backend.
+        Uses monotonic clock pacing so there is zero drift.
+        """
+        frame_duration_s = 0.020
+        next_tick = time.monotonic()
+
+        while not self._stop_event.is_set():
+            sr = self._sample_rate
+            frame_bytes = int(sr * frame_duration_s) * 2  # mono s16le
+
+            if self._streaming:
+                raw_pcm, _is_real = self.jitter.pop_chunk(frame_bytes)
+                processed, vu = self.dsp.process(raw_pcm)
+                self._vu_level = self._vu_level * 0.45 + vu * 0.55
+                with self._audio_tap_lock:
+                    tap = self._audio_tap
+                if tap is not None and _is_real:
+                    try:
+                        tap(processed, sr)
+                    except Exception:
+                        pass
+            else:
+                processed = bytes(frame_bytes)
+                self._vu_level *= 0.7
+
+            backend = self._backend
+            if backend is not None and backend.is_running():
+                backend.write_pcm(processed)
+
+            next_tick += frame_duration_s
+            sleep_for = next_tick - time.monotonic()
+            if sleep_for > 0:
+                self._stop_event.wait(sleep_for)
+            elif sleep_for < -0.100:
+                # Resync clock if OS suspended the thread
+                next_tick = time.monotonic()
+
+    def _stats_loop(self) -> None:
+        # 250ms interval cuts Qt/IPC overhead in half while keeping meters smooth
+        while not self._stop_event.wait(0.25):
+            self._emit_snapshot()
+
+    def _emit_snapshot(self) -> None:
+        if not self.on_snapshot:
+            return
+        snap = ReceiverSnapshot(
+            connected=self._connected,
+            streaming=self._streaming,
+            publisher_name=self._publisher_name,
+            publisher_platform=self._publisher_platform,
+            publisher_device_id=self._publisher_device_id,
+            sample_rate=self._sample_rate,
+            rtt_ms=self._rtt_ms,
+            vu_level=self._vu_level,
+            backend_name=self._backend.name if self._backend else "none",
+            virtual_device_name=self._backend.virtual_device_name if self._backend else "Not started",
+            desktop_count=self._desktop_count,
+            mobile_count=self._mobile_count,
+            desktops=list(self._desktops),
+            mobiles=list(self._mobiles),
+            all_devices=list(self._all_devices),
+            jitter=self.jitter.stats(),
+            last_error=self._last_error,
+        )
+        self.on_snapshot(snap)

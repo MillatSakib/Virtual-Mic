@@ -1,0 +1,116 @@
+# =============================================================================
+# Virtual Mic — Root .gitignore
+# =============================================================================
+
+# --- OS & Editors ---
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+*~
+*.swp
+*.swo
+*.bak
+.vscode/
+.idea/
+*.iml
+
+# --- Environment & Secrets (NEVER commit real secrets) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.jks
+*.keystore
+*.p12
+*.pfx
+google-services.json
+firebase-debug.log
+
+# --- Logs & Temporary Files ---
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.pid
+*.sock
+
+# --- Node.js Server (Server/) ---
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.npm/
+coverage/
+Server/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+store.json
+store.json.tmp
+
+# --- Python Desktop App (DesktopApp/) ---
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+*.spec
+DesktopApp/config.json
+*.wav
+*.pcm
+
+# --- Whisper / Local ML Caches ---
+.cache/
+*.bin
+*.gguf
+*.onnx
+*.safetensors
+
+# --- Android Studio / Gradle (Android App/) ---
+Android App/.gradle/
+Android App/build/
+Android App/app/build/
+Android App/captures/
+Android App/.cxx/
+Android App/.externalNativeBuild/
+.gradle/
+local.properties
+captures/
+.cxx/
+.externalNativeBuild/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.hprof
+output-metadata.json
+
+# --- Docker / Archives ---
+*.tar
+*.tar.gz
+*.tgz
+*.zip

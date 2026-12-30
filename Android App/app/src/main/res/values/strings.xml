@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Virtual Mic</string>
+    <string name="notif_channel_live">Live Microphone Stream</string>
+    <string name="notif_channel_live_desc">Keeps your phone microphone streaming in the background</string>
+    <string name="notif_channel_alert">Stream Recovery Alerts</string>
+    <string name="notif_channel_alert_desc">Alerts you if the system stopped the microphone stream</string>
+    <string name="action_stop">Stop Mic</string>
+    <string name="action_resume">Resume Mic</string>
+    <string name="default_server_url">https://mic.millatsakib.com</string>
+</resources>

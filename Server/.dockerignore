@@ -1,0 +1,15 @@
+node_modules
+npm-debug.log*
+.env
+.env.*
+!.env.example
+data
+deploy
+src/tests
+Dockerfile
+docker-compose*.yml
+.dockerignore
+.git
+.gitignore
+README.md
+*.md
