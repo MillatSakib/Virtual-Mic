@@ -58,12 +58,28 @@ def main() -> int:
     cfg = load_config()
     window = MainWindow(cfg)
 
+    shutdown_pending = False
+
     def handle_sig(_signum, _frame):
-        QTimer.singleShot(0, window._quit_app)
+        nonlocal shutdown_pending
+        shutdown_pending = True
 
     signal.signal(signal.SIGINT, handle_sig)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, handle_sig)
+
+    # Periodic wakeup lets C++ Qt event loop process Python SIGTERM/SIGINT handlers
+    # immediately instead of hanging until systemd sends SIGKILL (which orphans PipeWire nodes).
+    sig_timer = QTimer()
+    sig_timer.setInterval(250)
+
+    def _poll_signal():
+        if shutdown_pending:
+            sig_timer.stop()
+            window._quit_app()
+
+    sig_timer.timeout.connect(_poll_signal)
+    sig_timer.start()
 
     if start_minimized and cfg.access_token and cfg.refresh_token:
         window.hide()

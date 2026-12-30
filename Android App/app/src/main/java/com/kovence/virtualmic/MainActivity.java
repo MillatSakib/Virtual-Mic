@@ -24,6 +24,7 @@ import android.os.RemoteException;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -739,7 +740,12 @@ public class MainActivity extends AppCompatActivity {
         float d = getResources().getDisplayMetrics().density;
         Snackbar sb = Snackbar.make(root, message, Snackbar.LENGTH_SHORT);
         View sbView = sb.getView();
+        // Clear Material3's default colorOnSurface (white) background tint BEFORE setting
+        // the custom dark rounded drawable so neither the fill nor border gets washed out.
+        ViewCompat.setBackgroundTintList(sbView, null);
+        sbView.setBackgroundTintList(null);
         GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
         bg.setCornerRadius(14 * d);
         bg.setColor(Color.parseColor("#FF0F172A"));
         bg.setStroke(
@@ -747,12 +753,23 @@ public class MainActivity extends AppCompatActivity {
                 Color.parseColor(isConnectedState ? "#FF10B981" : "#FFF59E0B")
         );
         sbView.setBackground(bg);
+        sbView.setElevation(8 * d);
+        sbView.setPadding((int) (12 * d), (int) (2 * d), (int) (12 * d), (int) (2 * d));
+        ViewGroup.LayoutParams rawLp = sbView.getLayoutParams();
+        if (rawLp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) rawLp;
+            int side = (int) (14 * d);
+            mlp.setMargins(side, mlp.topMargin, side, (int) (12 * d));
+            sbView.setLayoutParams(mlp);
+        }
         TextView tv = sbView.findViewById(com.google.android.material.R.id.snackbar_text);
         if (tv != null) {
-            tv.setTextColor(Color.parseColor(isConnectedState ? "#6EE7B7" : "#FCD34D"));
+            tv.setTextColor(Color.parseColor(isConnectedState ? "#A7F3D0" : "#FDE68A"));
             tv.setTypeface(null, Typeface.BOLD);
             tv.setTextSize(13f);
             tv.setGravity(Gravity.CENTER);
+            tv.setMaxLines(2);
+            tv.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
         }
         sb.show();
     }

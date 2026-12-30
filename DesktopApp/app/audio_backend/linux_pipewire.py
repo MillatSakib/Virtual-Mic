@@ -82,6 +82,7 @@ class LinuxPipeWireBackend(VirtualMicBackend):
                 return
 
             self._stop_locked()
+            self._cleanup_stale_nodes_locked()
             self._sample_rate = new_rate
 
             props = (
@@ -115,6 +116,62 @@ class LinuxPipeWireBackend(VirtualMicBackend):
 
             self._start_player_locked(self._sample_rate)
             self._running = True
+
+    @staticmethod
+    def _is_owner_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if not os.path.exists(f"/proc/{pid}"):
+            return False
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", errors="ignore").lower()
+            return ("virtualmic" in cmd) or ("main.py" in cmd) or ("python" in cmd and "mic" in cmd)
+        except OSError:
+            return False
+
+    def _cleanup_stale_nodes_locked(self) -> int:
+        """Destroy orphaned virtualmic_source_* nodes left behind by crashes/SIGKILL."""
+        removed = 0
+        try:
+            raw = subprocess.check_output(["pw-dump"], stderr=subprocess.DEVNULL, timeout=2.0)
+            objs = json.loads(raw)
+        except Exception:
+            return 0
+
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            props = obj.get("info", {}).get("props", {})
+            node_name = str(props.get("node.name") or "")
+            if not node_name.startswith("virtualmic_source_"):
+                continue
+            node_id = obj.get("id")
+            if node_id is None or node_id == self._source_node_id:
+                continue
+
+            parts = node_name.split("_")
+            owner_pid = -1
+            if len(parts) >= 3 and parts[2].isdigit():
+                owner_pid = int(parts[2])
+
+            # Keep only nodes owned by a different, currently alive Virtual Mic process
+            if owner_pid != self._pid and self._is_owner_alive(owner_pid):
+                continue
+
+            try:
+                subprocess.run(
+                    ["pw-cli", "destroy", str(node_id)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                removed += 1
+            except Exception:
+                pass
+        return removed
 
     def _node_exists(self, node_id: int) -> bool:
         try:
