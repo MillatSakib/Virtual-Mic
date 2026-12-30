@@ -35,17 +35,17 @@ PY
   fi
 fi
 
-# 2. App Menu launcher mapped to hicolor icon & Qt desktopFileName ("virtualmic")
+# 2. App Menu & Dock launcher (exact StartupWMClass match for Qt5 XWayland + absolute logo icon)
 cat > "$APPS_DIR/virtualmic.desktop" <<EOF
 [Desktop Entry]
 Name=Virtual Mic
 Comment=Internet-based Virtual Microphone receiver
 Exec=$RUN_SCRIPT
-Icon=virtualmic
+Icon=$LOGO_PATH
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Network;
-StartupWMClass=virtualmic
+StartupWMClass=Virtual Mic
 EOF
 chmod +x "$APPS_DIR/virtualmic.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then

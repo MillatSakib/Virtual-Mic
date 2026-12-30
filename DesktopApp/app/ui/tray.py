@@ -1,4 +1,4 @@
-"""Cached system tray icon and brand logo loader (zero repeated disk I/O or D-Bus icon spam)."""
+"""Ultra-light cached system tray icon (24x24 reduces GNOME D-Bus payload from ~110 KB to ~3 KB)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _APP_ICON_CACHE: QIcon | None = None
 
 _STATUS_COLORS = {
     "muted": "#F59E0B",
-    "live": "#22C55E",
+    "live": "#10B981",
     "connected": "#3B82F6",
     "disconnected": "#64748B",
 }
@@ -41,7 +41,7 @@ def create_app_icon() -> QIcon:
     global _APP_ICON_CACHE
     if _APP_ICON_CACHE is not None:
         return _APP_ICON_CACHE
-    pix = load_logo_pixmap(256)
+    pix = load_logo_pixmap(128)
     if not pix.isNull():
         _APP_ICON_CACHE = QIcon(pix)
     else:
@@ -54,24 +54,24 @@ def _build_status_icon(state_key: str) -> QIcon:
         return _TRAY_ICON_CACHE[state_key]
 
     color_hex = _STATUS_COLORS.get(state_key, "#64748B")
-    base = load_logo_pixmap(64)
-    pix = QPixmap(64, 64)
+    # 24x24 keeps GNOME StatusNotifierItem D-Bus serialization tiny & instant!
+    sz = 24
+    base = load_logo_pixmap(sz)
+    pix = QPixmap(sz, sz)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
     p.setRenderHint(QPainter.SmoothPixmapTransform)
 
     if not base.isNull():
-        p.drawPixmap(0, 0, 64, 64, base)
+        p.drawPixmap(0, 0, sz, sz, base)
         p.setBrush(QColor(color_hex))
-        p.setPen(QPen(QColor("#0B1120"), 3))
-        p.drawEllipse(42, 42, 20, 20)
+        p.setPen(QPen(QColor("#060A13"), 1.5))
+        p.drawEllipse(15, 15, 8, 8)
     else:
         p.setBrush(QColor(color_hex))
         p.setPen(Qt.NoPen)
-        p.drawEllipse(6, 6, 52, 52)
-        p.setBrush(QColor("#0F172A"))
-        p.drawRoundedRect(24, 15, 16, 24, 8, 8)
+        p.drawEllipse(2, 2, 20, 20)
     p.end()
 
     icon = QIcon(pix)
@@ -79,7 +79,7 @@ def _build_status_icon(state_key: str) -> QIcon:
     return icon
 
 
-def create_mic_icon(status_color_hex: str = "#22C55E") -> QIcon:
+def create_mic_icon(status_color_hex: str = "#10B981") -> QIcon:
     for key, val in _STATUS_COLORS.items():
         if val.lower() == status_color_hex.lower():
             return _build_status_icon(key)
@@ -88,12 +88,11 @@ def create_mic_icon(status_color_hex: str = "#22C55E") -> QIcon:
 
 class TrayController:
     def __init__(self, window, on_show, on_toggle_mute, on_quit, on_toggle_dictation=None):
-        # Pre-warm all 4 tiny tray icons once at startup
         for k in _STATUS_COLORS:
             _build_status_icon(k)
 
         self.tray = QSystemTrayIcon(_build_status_icon("disconnected"), window)
-        self.tray.setToolTip("Virtual Mic Desktop")
+        self.tray.setToolTip("Virtual Mic")
 
         menu = QMenu()
         show_action = QAction("Open Virtual Mic", menu)
@@ -101,11 +100,11 @@ class TrayController:
         menu.addAction(show_action)
 
         if on_toggle_dictation is not None:
-            dictate_action = QAction("Start / Stop Whisper Dictation", menu)
+            dictate_action = QAction("Toggle Whisper Dictation", menu)
             dictate_action.triggered.connect(on_toggle_dictation)
             menu.addAction(dictate_action)
 
-        self.mute_action = QAction("Mute Mic Output", menu)
+        self.mute_action = QAction("Mute Output", menu)
         self.mute_action.setCheckable(True)
         self.mute_action.triggered.connect(on_toggle_mute)
         menu.addAction(self.mute_action)
@@ -114,6 +113,7 @@ class TrayController:
         quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(on_quit)
         menu.addAction(quit_action)
+        menu.ensurePolished()
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
@@ -121,7 +121,7 @@ class TrayController:
         )
 
         self._last_state_key = "disconnected"
-        self._last_tooltip = "Virtual Mic Desktop"
+        self._last_tooltip = "Virtual Mic"
         self._last_muted = False
 
     def show(self) -> None:
@@ -138,12 +138,11 @@ class TrayController:
             tooltip = f"Virtual Mic — LIVE{src}"
         elif connected:
             state_key = "connected"
-            tooltip = "Virtual Mic — Connected (Idle)"
+            tooltip = "Virtual Mic — Connected"
         else:
             state_key = "disconnected"
-            tooltip = "Virtual Mic — Disconnected"
+            tooltip = "Virtual Mic — Offline"
 
-        # Dirty-state guard: NEVER emit redundant D-Bus StatusNotifierItem updates!
         if state_key != self._last_state_key:
             self._last_state_key = state_key
             self.tray.setIcon(_build_status_icon(state_key))

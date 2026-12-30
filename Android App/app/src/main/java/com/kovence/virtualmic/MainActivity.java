@@ -7,6 +7,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -18,22 +21,16 @@ import android.os.Messenger;
 import android.os.PowerManager;
 import android.os.RemoteException;
 import android.provider.Settings;
-import android.text.Html;
 import android.view.Gravity;
-import android.view.View;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.appcompat.app.AlertDialog;
-
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
@@ -48,8 +45,12 @@ import com.kovence.virtualmic.auth.SecureTokenStore;
 import com.kovence.virtualmic.service.MicStreamService;
 import com.kovence.virtualmic.service.NotificationHelper;
 import com.kovence.virtualmic.service.ServiceIpc;
+import com.kovence.virtualmic.ui.AudioPulseView;
 import com.kovence.virtualmic.ui.AuthActivity;
 import com.kovence.virtualmic.ui.BatteryGuideDialog;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -62,9 +63,10 @@ public class MainActivity extends AppCompatActivity {
     private TextView textAccount;
     private TextView textStatusPill;
     private ImageButton btnMicToggle;
-    private View viewLevelRing;
+    private AudioPulseView audioPulseView;
     private TextView textMicHint;
-    private TextView textStats;
+    private TextView textMetricTime;
+    private TextView textMetricRtt;
     private TextView textPcHeader;
     private TextView textStreamSource;
     private LinearLayout containerDevices;
@@ -73,7 +75,14 @@ public class MainActivity extends AppCompatActivity {
     private SwitchMaterial switchHighRate;
     private MaterialButton btnBatteryFix;
 
+    // Single-source-of-truth UI state
     private boolean isStreaming = false;
+    private boolean serviceConnected = false;
+    private boolean remoteAnyStreaming = false;
+    private String remotePublisherName = "";
+    private String remotePublisherPlatform = "";
+    private int lastDesktopCount = 0;
+
     private boolean serviceBound = false;
     private boolean activityVisible = false;
     private String lastDevicesSignature = "";
@@ -137,6 +146,10 @@ public class MainActivity extends AppCompatActivity {
         public void onServiceDisconnected(ComponentName name) {
             serviceMessenger = null;
             serviceBound = false;
+            isStreaming = false;
+            serviceConnected = false;
+            renderStatusPill();
+            audioPulseView.setAudioState(false, false, 0f);
         }
     };
 
@@ -165,9 +178,10 @@ public class MainActivity extends AppCompatActivity {
         textAccount = findViewById(R.id.text_account);
         textStatusPill = findViewById(R.id.text_status_pill);
         btnMicToggle = findViewById(R.id.btn_mic_toggle);
-        viewLevelRing = findViewById(R.id.view_level_ring);
+        audioPulseView = findViewById(R.id.audio_pulse_view);
         textMicHint = findViewById(R.id.text_mic_hint);
-        textStats = findViewById(R.id.text_stats);
+        textMetricTime = findViewById(R.id.text_metric_time);
+        textMetricRtt = findViewById(R.id.text_metric_rtt);
         textPcHeader = findViewById(R.id.text_pc_header);
         textStreamSource = findViewById(R.id.text_stream_source);
         containerDevices = findViewById(R.id.container_devices);
@@ -176,8 +190,8 @@ public class MainActivity extends AppCompatActivity {
         switchHighRate = findViewById(R.id.switch_high_rate);
         btnBatteryFix = findViewById(R.id.btn_battery_fix);
 
-        textAccount.setText((accountState.displayName.isEmpty() ? accountState.email : accountState.displayName)
-                + "  •  " + accountState.deviceName);
+        String who = accountState.displayName.isEmpty() ? accountState.email : accountState.displayName;
+        textAccount.setText(who + "  •  " + accountState.deviceName);
         switchVoiceProcessing.setChecked(accountState.voiceProcessed);
         switchHighRate.setChecked(accountState.sampleRate == 48000);
 
@@ -194,6 +208,9 @@ public class MainActivity extends AppCompatActivity {
         btnBatteryFix.setOnClickListener(v -> requestIgnoreBatteryOptimization());
         findViewById(R.id.btn_oem_guide).setOnClickListener(v -> BatteryGuideDialog.showOemGuide(this));
         findViewById(R.id.btn_logout).setOnClickListener(v -> logout());
+
+        // Start cleanly in Ready state until service/presence confirms live state
+        renderStatusPill();
     }
 
     @Override
@@ -272,7 +289,8 @@ public class MainActivity extends AppCompatActivity {
 
         ContextCompat.startForegroundService(this, startIntent);
         isStreaming = true;
-        updateMicVisuals(true, false, 0f, 0, "Starting microphone...");
+        serviceConnected = false;
+        renderMicVisuals(0f, 0L, 0);
     }
 
     private void stopMicService() {
@@ -284,7 +302,10 @@ public class MainActivity extends AppCompatActivity {
             startService(stopIntent);
         }
         isStreaming = false;
-        updateMicVisuals(false, false, 0f, 0, "Ready — Tap mic to start");
+        serviceConnected = false;
+        remoteAnyStreaming = false;
+        remotePublisherName = "";
+        renderMicVisuals(0f, 0L, 0);
     }
 
     private void applyServiceState(Bundle b) {
@@ -294,21 +315,28 @@ public class MainActivity extends AppCompatActivity {
         int desktopCount = b.getInt(ServiceIpc.KEY_DESKTOP_COUNT, 0);
         int mobileCount = b.getInt(ServiceIpc.KEY_MOBILE_COUNT, 0);
         String allDevicesJson = b.getString(ServiceIpc.KEY_ALL_DEVICES_JSON, "[]");
-        boolean anyStreaming = b.getBoolean(ServiceIpc.KEY_ANY_STREAMING, streaming);
+        boolean anyStreaming = b.getBoolean(ServiceIpc.KEY_ANY_STREAMING, false);
         String pubName = b.getString(ServiceIpc.KEY_PUBLISHER_NAME, "");
         String pubPlatform = b.getString(ServiceIpc.KEY_PUBLISHER_PLATFORM, "");
         int rttMs = b.getInt(ServiceIpc.KEY_RTT_MS, 0);
         float rms = b.getFloat(ServiceIpc.KEY_RMS, 0f);
         long elapsed = b.getLong(ServiceIpc.KEY_ELAPSED_SEC, 0L);
-        String status = b.getString(ServiceIpc.KEY_STATUS_TEXT, "");
         String authExpired = b.getString(ServiceIpc.KEY_AUTH_EXPIRED, "");
         String deviceBlocked = b.getString(ServiceIpc.KEY_DEVICE_BLOCKED, "");
 
         isStreaming = streaming;
-        updateMicVisuals(streaming, connected, rms, elapsed, status.isEmpty() ? "Ready" : status);
-        textStats.setText(String.format("%02d:%02d  •  RTT %s",
-                elapsed / 60, elapsed % 60, connected ? (rttMs + " ms") : "-- ms"));
-        renderDevicesList(mobileCount, desktopCount, allDevicesJson, anyStreaming, pubName, pubPlatform);
+        serviceConnected = streaming && connected;
+        lastDesktopCount = desktopCount;
+
+        // Only update live stream source from service while actively streaming (avoids stale state on launch!)
+        if (streaming) {
+            remoteAnyStreaming = anyStreaming;
+            remotePublisherName = pubName;
+            remotePublisherPlatform = pubPlatform;
+            renderDevicesList(mobileCount, desktopCount, allDevicesJson, anyStreaming, pubName, pubPlatform);
+        }
+
+        renderMicVisuals(rms, elapsed, rttMs);
 
         if (deviceBlocked != null && !deviceBlocked.isEmpty()) {
             Toast.makeText(this, deviceBlocked, Toast.LENGTH_LONG).show();
@@ -321,6 +349,93 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void renderStatusPill() {
+        String text;
+        int textColor;
+        int bgColor;
+        int strokeColor;
+
+        if (isStreaming) {
+            if (!serviceConnected) {
+                text = "● Connecting...";
+                textColor = Color.parseColor("#FCD34D");
+                bgColor = Color.parseColor("#22F59E0B");
+                strokeColor = Color.parseColor("#55F59E0B");
+            } else if (lastDesktopCount > 0) {
+                text = "● LIVE • Streaming to " + lastDesktopCount + " PC" + (lastDesktopCount == 1 ? "" : "s");
+                textColor = Color.parseColor("#6EE7B7");
+                bgColor = Color.parseColor("#2210B981");
+                strokeColor = Color.parseColor("#5510B981");
+            } else {
+                text = "● Mic Live • Waiting for PC";
+                textColor = Color.parseColor("#7DD3FC");
+                bgColor = Color.parseColor("#2238BDF8");
+                strokeColor = Color.parseColor("#5538BDF8");
+            }
+        } else if (remoteAnyStreaming && remotePublisherName != null && !remotePublisherName.isEmpty()) {
+            text = "● Live on " + remotePublisherName;
+            textColor = Color.parseColor("#FCD34D");
+            bgColor = Color.parseColor("#22F59E0B");
+            strokeColor = Color.parseColor("#55F59E0B");
+        } else {
+            text = "● Ready";
+            textColor = Color.parseColor("#CBD5E1");
+            bgColor = Color.parseColor("#FF151F35");
+            strokeColor = Color.parseColor("#FF253452");
+        }
+
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setShape(GradientDrawable.RECTANGLE);
+        pillBg.setCornerRadius(999f);
+        pillBg.setColor(bgColor);
+        pillBg.setStroke(Math.max(1, (int) getResources().getDisplayMetrics().density), strokeColor);
+
+        textStatusPill.setBackground(pillBg);
+        textStatusPill.setText(text);
+        textStatusPill.setTextColor(textColor);
+    }
+
+    private void renderMicVisuals(float rms, long elapsedSec, int rttMs) {
+        renderStatusPill();
+        audioPulseView.setAudioState(isStreaming, serviceConnected, rms);
+
+        if (isStreaming) {
+            btnMicToggle.setBackgroundResource(R.drawable.bg_mic_live);
+            textMicHint.setText("Streaming continuously in background • Tap to stop");
+            textMetricTime.setText(String.format("%02d:%02d", elapsedSec / 60, elapsedSec % 60));
+            textMetricRtt.setText(serviceConnected ? (rttMs + " ms") : "-- ms");
+        } else {
+            btnMicToggle.setBackgroundResource(R.drawable.bg_mic_idle);
+            textMicHint.setText("Tap to keep microphone live in background");
+            textMetricTime.setText("00:00");
+            textMetricRtt.setText("-- ms");
+        }
+
+        switchVoiceProcessing.setEnabled(!isStreaming);
+        switchHighRate.setEnabled(!isStreaming);
+    }
+
+    private TextView makeBadge(String label, int textColor, int bgColor, int strokeColor) {
+        float d = getResources().getDisplayMetrics().density;
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(10f);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setTextColor(textColor);
+        tv.setPadding((int) (7 * d), (int) (2 * d), (int) (7 * d), (int) (2 * d));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(999f);
+        bg.setColor(bgColor);
+        bg.setStroke(Math.max(1, (int) (0.8f * d)), strokeColor);
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.setMarginStart((int) (6 * d));
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
     private void renderDevicesList(
             int mobileCount,
             int desktopCount,
@@ -331,19 +446,19 @@ public class MainActivity extends AppCompatActivity {
     ) {
         String sig = mobileCount + "|" + desktopCount + "|" + anyStreaming + "|" + pubName + "|" + allDevicesJson;
         if (sig.equals(lastDevicesSignature)) {
-            return; // Zero flicker & zero wasted layout inflation when state hasn't changed!
+            return;
         }
         lastDevicesSignature = sig;
 
-        textPcHeader.setText("Active Nodes & Devices (" + mobileCount + " Mobile" + (mobileCount == 1 ? "" : "s")
-                + " • " + desktopCount + " PC" + (desktopCount == 1 ? "" : "s") + ")");
+        textPcHeader.setText(mobileCount + " Mobile" + (mobileCount == 1 ? "" : "s")
+                + " • " + desktopCount + " PC" + (desktopCount == 1 ? "" : "s") + " online");
 
         if (anyStreaming && pubName != null && !pubName.isEmpty()) {
             String plat = (pubPlatform != null && !pubPlatform.isEmpty()) ? (" (" + pubPlatform + ")") : "";
-            textStreamSource.setText("● Streaming from: " + pubName + plat);
+            textStreamSource.setText("Streaming from " + pubName + plat);
             textStreamSource.setTextColor(ContextCompat.getColor(this, R.color.vm_green));
         } else {
-            textStreamSource.setText("No active stream right now");
+            textStreamSource.setText("No active stream");
             textStreamSource.setTextColor(ContextCompat.getColor(this, R.color.vm_text_secondary));
         }
 
@@ -358,61 +473,98 @@ public class MainActivity extends AppCompatActivity {
         if (arr.length() == 0) {
             TextView empty = new TextView(this);
             empty.setText("No devices registered yet.");
-            empty.setTextColor(ContextCompat.getColor(this, R.color.vm_text_secondary));
-            empty.setTextSize(13f);
+            empty.setTextColor(ContextCompat.getColor(this, R.color.vm_text_muted));
+            empty.setTextSize(12.5f);
             containerDevices.addView(empty);
             return;
         }
 
         final String selfId = store.load().deviceId;
-        final float density = getResources().getDisplayMetrics().density;
+        final float d = getResources().getDisplayMetrics().density;
 
+        // Sort current device ("You") first for immediate visual clarity
+        List<JSONObject> sorted = new ArrayList<>();
         for (int i = 0; i < arr.length(); i++) {
-            JSONObject d = arr.optJSONObject(i);
-            if (d == null) continue;
-            final String devId = d.optString("deviceId", "");
-            final String devName = d.optString("deviceName", "Device");
-            final String plat = d.optString("platform", "");
-            final String role = d.optString("role", "desktop");
-            final boolean online = d.optBoolean("online", false);
-            final boolean devLive = d.optBoolean("streaming", false);
-            final boolean blocked = d.optBoolean("blocked", false);
+            JSONObject obj = arr.optJSONObject(i);
+            if (obj == null) continue;
+            if (selfId != null && selfId.equals(obj.optString("deviceId", ""))) {
+                sorted.add(0, obj);
+            } else {
+                sorted.add(obj);
+            }
+        }
+
+        for (JSONObject dev : sorted) {
+            final String devId = dev.optString("deviceId", "");
+            final String devName = dev.optString("deviceName", "Device");
+            final String plat = dev.optString("platform", "");
+            final String role = dev.optString("role", "desktop");
+            final boolean online = dev.optBoolean("online", false);
+            final boolean devLive = dev.optBoolean("streaming", false);
+            final boolean blocked = dev.optBoolean("blocked", false);
             final boolean isSelf = selfId != null && selfId.equals(devId);
 
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, (int) (4 * density), 0, (int) (4 * density));
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setBackgroundResource(R.drawable.bg_device_row);
+            card.setPadding((int) (12 * d), (int) (10 * d), (int) (10 * d), (int) (10 * d));
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            cardLp.bottomMargin = (int) (8 * d);
+            card.setLayoutParams(cardLp);
 
-            String colorHex;
-            String badge;
-            if (blocked) {
-                colorHex = "#EF4444";
-                badge = "BLOCKED";
-            } else if (devLive) {
-                colorHex = "#22C55E";
-                badge = "LIVE STREAMING";
-            } else if (online) {
-                colorHex = "mobile".equals(role) ? "#38BDF8" : "#60A5FA";
-                badge = "Online";
-            } else {
-                colorHex = "#64748B";
-                badge = "Offline";
-            }
+            // Colored status dot
+            TextView dot = new TextView(this);
+            dot.setText("●");
+            dot.setTextSize(12f);
+            int dotColor;
+            if (blocked) dotColor = Color.parseColor("#EF4444");
+            else if (devLive) dotColor = Color.parseColor("#10B981");
+            else if (online) dotColor = Color.parseColor("mobile".equals(role) ? "#38BDF8" : "#60A5FA");
+            else dotColor = Color.parseColor("#475569");
+            dot.setTextColor(dotColor);
+            dot.setPadding(0, 0, (int) (10 * d), 0);
+            card.addView(dot);
 
-            String selfTag = isSelf ? " [This phone]" : "";
-            String html = "<font color='" + colorHex + "'>●</font> <b>" + escapeHtml(devName) + "</b>"
-                    + " <font color='#94A3B8'>(" + escapeHtml(plat + selfTag) + ")</font>"
-                    + " — <font color='" + colorHex + "'><b>" + badge + "</b></font>";
-
-            TextView tv = new TextView(this);
-            tv.setText(Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY));
-            tv.setTextColor(ContextCompat.getColor(this, R.color.vm_text_primary));
-            tv.setTextSize(12.5f);
-            LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(
+            // Name + badges + subtitle column
+            LinearLayout infoCol = new LinearLayout(this);
+            infoCol.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
             );
-            row.addView(tv, tvLp);
+
+            LinearLayout titleRow = new LinearLayout(this);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView nameTv = new TextView(this);
+            nameTv.setText(devName);
+            nameTv.setTextColor(ContextCompat.getColor(this, R.color.vm_text_primary));
+            nameTv.setTextSize(13.5f);
+            nameTv.setTypeface(null, Typeface.BOLD);
+            titleRow.addView(nameTv);
+
+            if (isSelf) {
+                titleRow.addView(makeBadge("You", Color.parseColor("#7DD3FC"), Color.parseColor("#2238BDF8"), Color.parseColor("#5538BDF8")));
+            }
+            if (blocked) {
+                titleRow.addView(makeBadge("Blocked", Color.parseColor("#FCA5A5"), Color.parseColor("#22EF4444"), Color.parseColor("#55EF4444")));
+            } else if (devLive) {
+                titleRow.addView(makeBadge("LIVE", Color.parseColor("#6EE7B7"), Color.parseColor("#2210B981"), Color.parseColor("#5510B981")));
+            }
+
+            TextView subTv = new TextView(this);
+            String stateWord = blocked ? "Blocked from account" : (devLive ? "Streaming audio" : (online ? "Online" : "Offline"));
+            String platNice = plat.isEmpty() ? role : (Character.toUpperCase(plat.charAt(0)) + plat.substring(1));
+            subTv.setText(platNice + " • " + stateWord);
+            subTv.setTextColor(ContextCompat.getColor(this, R.color.vm_text_muted));
+            subTv.setTextSize(11.5f);
+
+            infoCol.addView(titleRow);
+            infoCol.addView(subTv);
+            card.addView(infoCol, infoLp);
 
             if (!isSelf && !devId.isEmpty()) {
                 MaterialButton btn = new MaterialButton(this);
@@ -423,19 +575,20 @@ public class MainActivity extends AppCompatActivity {
                 btn.setInsetBottom(0);
                 btn.setMinHeight(0);
                 btn.setMinimumHeight(0);
-                btn.setPadding((int) (10 * density), (int) (4 * density), (int) (10 * density), (int) (4 * density));
+                btn.setCornerRadius((int) (8 * d));
+                btn.setPadding((int) (12 * d), (int) (5 * d), (int) (12 * d), (int) (5 * d));
                 btn.setBackgroundTintList(ContextCompat.getColorStateList(
                         this, blocked ? R.color.vm_green_dark : R.color.vm_red
                 ));
                 btn.setOnClickListener(v -> confirmToggleBlock(devId, devName, blocked));
                 LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, (int) (30 * density)
+                        LinearLayout.LayoutParams.WRAP_CONTENT, (int) (32 * d)
                 );
-                btnLp.setMarginStart((int) (8 * density));
-                row.addView(btn, btnLp);
+                btnLp.setMarginStart((int) (8 * d));
+                card.addView(btn, btnLp);
             }
 
-            containerDevices.addView(row);
+            containerDevices.addView(card);
         }
     }
 
@@ -519,38 +672,18 @@ public class MainActivity extends AppCompatActivity {
         final String allJson = allDevs != null ? allDevs.toString() : "[]";
 
         runOnUiThread(() -> {
-            if (activityVisible && (!isStreaming || forceUpdate)) {
+            if (!activityVisible) return;
+            if (!isStreaming) {
+                remoteAnyStreaming = anyLive;
+                remotePublisherName = pubName;
+                remotePublisherPlatform = pubPlatform;
+                lastDesktopCount = dCount;
+                renderStatusPill();
+            }
+            if (!isStreaming || forceUpdate) {
                 renderDevicesList(mCount, dCount, allJson, anyLive, pubName, pubPlatform);
             }
         });
-    }
-
-    private static String escapeHtml(String s) {
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-    }
-
-    private void updateMicVisuals(boolean streaming, boolean connected, float rms, long elapsed, String status) {
-        if (streaming) {
-            btnMicToggle.setBackgroundResource(R.drawable.bg_mic_live);
-            textMicHint.setText("Always ON in background • Tap to STOP");
-            textStatusPill.setText((connected ? "● LIVE — " : "● ") + status);
-            textStatusPill.setTextColor(ContextCompat.getColor(
-                    this, connected ? R.color.vm_green : R.color.vm_amber));
-            float scale = 1.0f + (Math.min(1f, rms) * 0.35f);
-            viewLevelRing.setScaleX(scale);
-            viewLevelRing.setScaleY(scale);
-            viewLevelRing.setAlpha(0.25f + Math.min(1f, rms) * 0.75f);
-        } else {
-            btnMicToggle.setBackgroundResource(R.drawable.bg_mic_idle);
-            textMicHint.setText("Tap once to keep mic ON continuously");
-            textStatusPill.setText("● " + status);
-            textStatusPill.setTextColor(ContextCompat.getColor(this, R.color.vm_text_primary));
-            viewLevelRing.setAlpha(0f);
-            viewLevelRing.setScaleX(1f);
-            viewLevelRing.setScaleY(1f);
-        }
-        switchVoiceProcessing.setEnabled(!streaming);
-        switchHighRate.setEnabled(!streaming);
     }
 
     private void sendToService(int what) {
@@ -595,10 +728,10 @@ public class MainActivity extends AppCompatActivity {
                 == PackageManager.PERMISSION_GRANTED;
         boolean battOk = isBatteryOptimizationIgnored();
 
-        String text = (micOk ? "✓ " : "✗ ") + "Microphone permission\n"
-                + (notifOk ? "✓ " : "✗ ") + "Notification permission (foreground alert)\n"
-                + (battOk ? "✓ " : "✗ ") + "Battery optimization disabled (Unrestricted)\n"
-                + "✓ Isolated :mic process + WakeLock + WifiLock enabled";
+        String text = (micOk ? "✓  " : "✗  ") + "Microphone permission\n"
+                + (notifOk ? "✓  " : "✗  ") + "Foreground notification permission\n"
+                + (battOk ? "✓  " : "✗  ") + "Unrestricted battery (never sleep)\n"
+                + "✓  Isolated :mic process + WakeLock + WifiLock";
         textSurvivalStatus.setText(text);
         btnBatteryFix.setText(battOk ? "Battery OK ✓" : "Disable Battery Kill");
         btnBatteryFix.setEnabled(!battOk);

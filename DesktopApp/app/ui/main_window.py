@@ -7,7 +7,7 @@ import html
 import platform
 import threading
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QApplication,
@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QStackedWidget,
     QTabWidget,
@@ -49,38 +50,61 @@ from ..whisper.model_manager import (
 )
 from .dictation_hud import DictationHud
 from .tray import TrayController, create_app_icon, load_logo_pixmap
+from .vu_meter import VuMeterWidget
 
 DARK_STYLESHEET = """
 QWidget {
-    background-color: #0B1120;
+    background-color: #060A13;
     color: #E2E8F0;
     font-family: "Inter", "Ubuntu", "Segoe UI", sans-serif;
     font-size: 13px;
 }
 QFrame#Card {
-    background-color: #111827;
-    border: 1px solid #1E293B;
-    border-radius: 12px;
+    background-color: #0D1424;
+    border: 1px solid #1E2B45;
+    border-radius: 14px;
 }
-QLineEdit, QComboBox, QPlainTextEdit {
-    background-color: #0F172A;
-    border: 1px solid #334155;
-    border-radius: 8px;
-    padding: 8px 10px;
+QFrame#SubCard {
+    background-color: #131C30;
+    border: 1px solid #243352;
+    border-radius: 10px;
+}
+QLabel#SectionLabel {
+    color: #64748B;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    background: transparent;
+}
+QLineEdit, QComboBox, QPlainTextEdit, QKeySequenceEdit {
+    background-color: #111A2E;
+    border: 1px solid #283858;
+    border-radius: 9px;
+    padding: 7px 11px;
     color: #F8FAFC;
 }
-QLineEdit:focus, QComboBox:focus {
+QLineEdit:focus, QComboBox:focus, QKeySequenceEdit:focus {
     border: 1px solid #38BDF8;
 }
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
 QPushButton {
-    background-color: #1E293B;
-    border: 1px solid #334155;
-    border-radius: 8px;
-    padding: 9px 16px;
+    background-color: #182338;
+    border: 1px solid #2A3B5C;
+    border-radius: 9px;
+    padding: 7px 14px;
     font-weight: 600;
+    color: #E2E8F0;
 }
 QPushButton:hover {
-    background-color: #334155;
+    background-color: #22324F;
+}
+QPushButton:disabled {
+    color: #64748B;
+    background-color: #111827;
+    border-color: #1E293B;
 }
 QPushButton#PrimaryBtn {
     background-color: #2563EB;
@@ -88,55 +112,112 @@ QPushButton#PrimaryBtn {
     color: #FFFFFF;
 }
 QPushButton#PrimaryBtn:hover {
-    background-color: #1D4ED8;
+    background-color: #3B82F6;
+}
+QPushButton#PrimaryBtn:disabled {
+    background-color: #1E3A5F;
+    color: #94A3B8;
 }
 QPushButton#DangerBtn {
-    background-color: #991B1B;
+    background-color: #B91C1C;
     border: none;
     color: #FFFFFF;
 }
 QPushButton#DangerBtn:hover {
-    background-color: #B91C1C;
+    background-color: #DC2626;
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    background: #1E2B45;
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: #3B82F6;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #F8FAFC;
+    border: 2px solid #3B82F6;
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 8px;
 }
 QProgressBar {
-    background-color: #0F172A;
-    border: 1px solid #1E293B;
-    border-radius: 6px;
-    height: 16px;
+    background-color: #131C30;
+    border: 1px solid #1E2B45;
+    border-radius: 7px;
+    height: 14px;
     text-align: center;
+    font-size: 11px;
+    color: #E2E8F0;
 }
 QProgressBar::chunk {
-    background-color: #22C55E;
-    border-radius: 5px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10B981, stop:1 #38BDF8);
+    border-radius: 6px;
 }
 QTabWidget::pane {
     border: none;
 }
+QTabBar {
+    background: transparent;
+}
 QTabBar::tab {
-    background-color: #111827;
+    background-color: #0D1424;
     color: #94A3B8;
-    border: 1px solid #1E293B;
-    border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
-    padding: 9px 20px;
-    min-width: 145px;
+    border: 1px solid #1E2B45;
+    border-radius: 9px;
+    padding: 7px 16px;
+    min-width: 130px;
     margin-right: 6px;
+    margin-bottom: 4px;
     font-weight: 600;
 }
 QTabBar::tab:selected {
-    background-color: #1E293B;
+    background-color: #1A2742;
     color: #F8FAFC;
-    border-color: #38BDF8;
+    border: 1px solid #38BDF8;
 }
-QKeySequenceEdit {
-    background-color: #0F172A;
-    border: 1px solid #334155;
-    border-radius: 8px;
-    padding: 6px 10px;
-    color: #F8FAFC;
+QScrollArea {
+    background: transparent;
+    border: none;
+}
+QScrollBar:vertical {
+    background: #060A13;
+    width: 7px;
+    margin: 0px;
+}
+QScrollBar::handle:vertical {
+    background: #253452;
+    min-height: 24px;
+    border-radius: 3px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #38BDF8;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
 }
 """
+
+
+def _wrap_scroll(content: QWidget) -> QScrollArea:
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    scroll.setWidget(content)
+    return scroll
+
+
+class _WheelGuard(QObject):
+    """Prevents accidental mouse-wheel changes on QComboBox/QSlider while scrolling a QScrollArea."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
 
 
 class MainWindow(QMainWindow):
@@ -149,6 +230,8 @@ class MainWindow(QMainWindow):
     sig_dictation_status = pyqtSignal(str, str, float)
     sig_dictation_transcript = pyqtSignal(str, str)
     sig_device_action_done = pyqtSignal(bool, str)
+    sig_show_window = pyqtSignal()
+    sig_ram_status = pyqtSignal(str)
 
     def __init__(self, cfg: AppConfig):
         super().__init__()
@@ -160,6 +243,7 @@ class MainWindow(QMainWindow):
         self._downloading_model = False
         self._download_cancel = threading.Event()
         self._hud = DictationHud()
+        self._wheel_guard = _WheelGuard(self)
 
         # Performance caches to prevent redundant Qt stylesheet & layout churn
         self._last_snapshot: ReceiverSnapshot | None = None
@@ -181,16 +265,33 @@ class MainWindow(QMainWindow):
             on_transcript=lambda txt, det: self.sig_dictation_transcript.emit(txt, det),
             on_log=lambda m: self.sig_log.emit(m),
         )
+        self.dictation.set_ram_callback(lambda mid: self.sig_ram_status.emit(mid or ""))
         self.ipc_server = DictationIpcServer(
             on_toggle=self.dictation.toggle,
             on_stop=self.dictation.stop_and_transcribe,
+            on_show=lambda: self.sig_show_window.emit(),
         )
         self.ipc_server.start()
 
         self.setWindowTitle("Virtual Mic — Desktop Receiver")
         self.setWindowIcon(create_app_icon())
-        self.resize(620, 770)
         self.setStyleSheet(DARK_STYLESHEET)
+
+        # Adapt window size gracefully to any screen (720p HD, 768p, 1080p, 4K, scaled)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(600, max(420, int(avail.width() * 0.90)))
+            target_h = min(720, max(460, int(avail.height() * 0.88)))
+            self.setMinimumSize(min(400, max(320, avail.width() - 24)), min(420, max(360, avail.height() - 48)))
+            self.resize(target_w, target_h)
+            self.move(
+                avail.x() + (avail.width() - target_w) // 2,
+                avail.y() + (avail.height() - target_h) // 2,
+            )
+        else:
+            self.setMinimumSize(400, 420)
+            self.resize(560, 640)
 
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
@@ -218,6 +319,8 @@ class MainWindow(QMainWindow):
         self.sig_dictation_status.connect(self._on_dictation_status)
         self.sig_dictation_transcript.connect(self._on_dictation_transcript)
         self.sig_device_action_done.connect(self._on_device_action_done)
+        self.sig_show_window.connect(self._restore_from_tray)
+        self.sig_ram_status.connect(self._on_ram_status_changed)
 
         self._refresh_whisper_models_ui()
         if self.cfg.dictation_enabled and is_model_downloaded(self.cfg.whisper_model):
@@ -302,13 +405,13 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.lbl_auth_status)
         outer.addLayout(btn_row)
         outer.addStretch(2)
-        return page
+        return _wrap_scroll(page)
 
     def _build_dashboard_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
 
         # Top header
         header = QHBoxLayout()
@@ -334,8 +437,8 @@ class MainWindow(QMainWindow):
         tabs.tabBar().setExpanding(False)
         mic_tab = QWidget()
         mic_layout = QVBoxLayout(mic_tab)
-        mic_layout.setContentsMargins(0, 10, 0, 0)
-        mic_layout.setSpacing(12)
+        mic_layout.setContentsMargins(2, 8, 6, 6)
+        mic_layout.setSpacing(9)
 
         # Status card
         status_card = QFrame()
@@ -351,10 +454,7 @@ class MainWindow(QMainWindow):
         self.lbl_vdev = QLabel("Virtual Mic: initializing...")
         self.lbl_vdev.setStyleSheet("color: #38BDF8; font-weight: 600;")
 
-        self.vu_bar = QProgressBar()
-        self.vu_bar.setRange(0, 100)
-        self.vu_bar.setValue(0)
-        self.vu_bar.setFormat("Mic Level: %p%")
+        self.vu_bar = VuMeterWidget()
 
         sc_layout.addWidget(self.lbl_conn_badge)
         sc_layout.addWidget(self.lbl_stream_info)
@@ -460,12 +560,13 @@ class MainWindow(QMainWindow):
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setMaximumBlockCount(120)
+        self.txt_log.setMinimumHeight(80)
         self.txt_log.setPlaceholderText("Connection & audio events appear here...")
         mic_layout.addWidget(self.txt_log, 1)
 
         whisper_tab = self._build_whisper_tab()
-        tabs.addTab(mic_tab, "Mic & Active Nodes")
-        tabs.addTab(whisper_tab, "Whisper Dictation")
+        tabs.addTab(_wrap_scroll(mic_tab), "Mic && Active Nodes")
+        tabs.addTab(_wrap_scroll(whisper_tab), "Whisper Dictation")
         layout.addWidget(tabs, 1)
 
         return page
@@ -473,8 +574,8 @@ class MainWindow(QMainWindow):
     def _build_whisper_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(0, 10, 0, 0)
-        layout.setSpacing(12)
+        layout.setContentsMargins(2, 8, 6, 6)
+        layout.setSpacing(9)
 
         # 1. Model download & selection card
         model_card = QFrame()
@@ -512,6 +613,21 @@ class MainWindow(QMainWindow):
         m_layout.addWidget(self.cmb_whisper_model)
         m_layout.addWidget(self.lbl_model_notes)
         m_layout.addLayout(m_btn_row)
+
+        ram_row = QHBoxLayout()
+        self.lbl_ram_status = QLabel("○ RAM: Not loaded (auto-loads when dictation starts)")
+        self.lbl_ram_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self.btn_load_ram = QPushButton("Load in RAM")
+        self.btn_load_ram.setFixedHeight(30)
+        self.btn_load_ram.clicked.connect(lambda: self.dictation.preload_model(self.cfg.whisper_model))
+        self.btn_unload_ram = QPushButton("Unload")
+        self.btn_unload_ram.setFixedHeight(30)
+        self.btn_unload_ram.clicked.connect(self.dictation.unload_model)
+        ram_row.addWidget(self.lbl_ram_status, 1)
+        ram_row.addWidget(self.btn_load_ram)
+        ram_row.addWidget(self.btn_unload_ram)
+        m_layout.addLayout(ram_row)
+
         m_layout.addWidget(self.whisper_prog)
         m_layout.addWidget(self.lbl_whisper_dl_status)
         layout.addWidget(model_card)
@@ -591,16 +707,47 @@ class MainWindow(QMainWindow):
         self.cb_restore_clip.setChecked(self.cfg.dictation_restore_clipboard)
         self.cb_restore_clip.toggled.connect(self._save_dictation_opts)
 
+        self.cb_realtime = QCheckBox("Real-time chunked streaming (transcribe & type while speaking)")
+        self.cb_realtime.setChecked(self.cfg.dictation_realtime_mode)
+        self.cb_realtime.toggled.connect(self._save_dictation_opts)
+
+        pause_row = QHBoxLayout()
+        self.sl_pause = QSlider(Qt.Horizontal)
+        self.sl_pause.setRange(350, 1500)
+        self.sl_pause.setSingleStep(50)
+        self.sl_pause.setValue(int(self.cfg.dictation_pause_ms))
+        self.lbl_pause = QLabel(f"{int(self.cfg.dictation_pause_ms)} ms")
+        self.lbl_pause.setMinimumWidth(52)
+        self.sl_pause.valueChanged.connect(self._on_pause_changed)
+        pause_row.addWidget(self.sl_pause)
+        pause_row.addWidget(self.lbl_pause)
+
         self.btn_test_dictate = QPushButton("Start / Stop Dictation Now")
         self.btn_test_dictate.clicked.connect(self.dictation.toggle)
 
         opt_form.addRow("Language", self.cmb_lang)
         opt_form.addRow("Audio Source", self.cmb_input_src)
+        opt_form.addRow("Chunk Pause", pause_row)
+        opt_form.addRow("", self.cb_realtime)
         opt_form.addRow("", self.cb_auto_paste)
         opt_form.addRow("", self.cb_shift_paste)
         opt_form.addRow("", self.cb_restore_clip)
         opt_form.addRow("", self.btn_test_dictate)
         layout.addWidget(opt_card)
+
+        # Prevent mouse wheel from accidentally changing combo/slider values while scrolling
+        for w in (
+            self.cmb_backend,
+            self.cmb_win_dev,
+            self.cmb_whisper_model,
+            self.cmb_lang,
+            self.cmb_input_src,
+            self.sl_gain,
+            self.sl_jitter,
+            self.sl_pause,
+        ):
+            w.setFocusPolicy(Qt.StrongFocus)
+            w.installEventFilter(self._wheel_guard)
 
         # 4. Transcript history
         self.lbl_dict_state = QLabel("Status: Idle")
@@ -609,6 +756,7 @@ class MainWindow(QMainWindow):
 
         self.txt_transcripts = QPlainTextEdit()
         self.txt_transcripts.setReadOnly(True)
+        self.txt_transcripts.setMinimumHeight(85)
         self.txt_transcripts.setPlaceholderText("Transcribed text history will appear here...")
         layout.addWidget(self.txt_transcripts, 1)
 
@@ -660,7 +808,7 @@ class MainWindow(QMainWindow):
         self._enter_dashboard()
 
     def _enter_dashboard(self) -> None:
-        self.lbl_user.setText(f"{self.cfg.display_name or self.cfg.email}  •  {self.cfg.device_name}")
+        self.lbl_user.setText(f"{self.cfg.display_name or self.cfg.email}  •  {self.cfg.device_name} (You)")
         self.stack.setCurrentWidget(self.dash_page)
         self._restart_engine()
 
@@ -673,8 +821,10 @@ class MainWindow(QMainWindow):
             on_snapshot=lambda snap: self.sig_snapshot.emit(snap),
             on_auth_lost=lambda msg: self.sig_auth_lost.emit(msg),
             on_log=lambda msg: self.sig_log.emit(msg),
+            on_stream_ended=self.dictation.notify_phone_stream_stopped,
         )
         self.engine.set_muted(self._muted)
+        self.engine.set_ui_visible(self.isVisible())
         self.engine.start()
 
     def _update_snapshot_ui(self, snap: ReceiverSnapshot) -> None:
@@ -718,10 +868,10 @@ class MainWindow(QMainWindow):
 
         self._render_active_nodes(snap)
 
-        vu_pct = int(round(max(0.0, min(1.0, snap.vu_level)) * 100))
-        if vu_pct != self._last_vu_pct:
-            self._last_vu_pct = vu_pct
-            self.vu_bar.setValue(vu_pct)
+        if snap.streaming:
+            self.vu_bar.set_level(snap.vu_level)
+        else:
+            self.vu_bar.reset()
 
         if snap.jitter:
             diag_text = (
@@ -788,6 +938,12 @@ class MainWindow(QMainWindow):
             self.devices_layout.addWidget(lbl)
             return
 
+        # Sort current PC ("You") to the top for instant clarity
+        devices = sorted(
+            devices,
+            key=lambda d: (0 if str(d.get("deviceId", "")) == self.cfg.device_id else 1),
+        )
+
         for d in devices:
             dev_id = str(d.get("deviceId", ""))
             dev_name = str(d.get("deviceName", "Device"))
@@ -798,42 +954,43 @@ class MainWindow(QMainWindow):
             blocked = bool(d.get("blocked", False))
             is_self = dev_id == self.cfg.device_id
 
-            row_widget = QWidget()
-            row = QHBoxLayout(row_widget)
-            row.setContentsMargins(2, 2, 2, 2)
-            row.setSpacing(8)
-
             if blocked:
                 dot_color, badge = "#EF4444", "BLOCKED"
             elif streaming:
-                dot_color, badge = "#22C55E", "LIVE STREAMING"
+                dot_color, badge = "#10B981", "LIVE"
             elif online:
                 dot_color, badge = ("#38BDF8" if role == "mobile" else "#60A5FA"), "Online"
             else:
                 dot_color, badge = "#64748B", "Offline"
 
-            self_tag = " [This PC]" if is_self else ""
+            self_tag = " <span style='background-color:#152C47;color:#7DD3FC;font-weight:700;'>&nbsp;You&nbsp;</span>" if is_self else ""
+            row_frame = QFrame()
+            row_frame.setObjectName("SubCard")
+            row = QHBoxLayout(row_frame)
+            row.setContentsMargins(10, 7, 10, 7)
+            row.setSpacing(8)
+
             lbl = QLabel(
-                f"<span style='color:{dot_color};'>●</span> <b>{html.escape(dev_name)}</b> "
-                f"<span style='color:#94A3B8;'>({html.escape(plat)}{self_tag})</span> — "
-                f"<span style='color:{dot_color};font-weight:600;'>{badge}</span>"
+                f"<span style='color:{dot_color};'>●</span> <b>{html.escape(dev_name)}</b>{self_tag} "
+                f"<span style='color:#64748B;'>• {html.escape(plat)}</span> "
+                f"<span style='color:{dot_color};font-weight:600;'>— {badge}</span>"
             )
             lbl.setTextFormat(Qt.RichText)
-            lbl.setStyleSheet("font-size: 12px;")
+            lbl.setStyleSheet("font-size: 12px; background: transparent; border: none;")
             row.addWidget(lbl, 1)
 
             if not is_self and dev_id:
                 btn = QPushButton("Unblock" if blocked else "Block")
                 btn.setFixedHeight(26)
                 btn.setStyleSheet(
-                    "padding: 2px 10px; font-size: 11px; background-color: #166534; border: none;"
+                    "padding: 2px 11px; font-size: 11px; border-radius: 7px; background-color: #047857; border: none; color: #ECFDF5;"
                     if blocked
-                    else "padding: 2px 10px; font-size: 11px; background-color: #7F1D1D; border: none;"
+                    else "padding: 2px 11px; font-size: 11px; border-radius: 7px; background-color: #991B1B; border: none; color: #FEF2F2;"
                 )
                 btn.clicked.connect(lambda _c, did=dev_id, dname=dev_name, blk=blocked: self._toggle_device_block(did, dname, blk))
                 row.addWidget(btn)
 
-            self.devices_layout.addWidget(row_widget)
+            self.devices_layout.addWidget(row_frame)
 
     def _toggle_device_block(self, device_id: str, device_name: str, currently_blocked: bool) -> None:
         if not currently_blocked:
@@ -935,11 +1092,35 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "Session Expired", msg)
 
     def _restore_from_tray(self) -> None:
+        # Re-clamp window to the active screen (handles monitor switching / HD projectors)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if self.width() > avail.width() - 16 or self.height() > avail.height() - 32:
+                self.resize(
+                    min(self.width(), max(400, avail.width() - 24)),
+                    min(self.height(), max(420, avail.height() - 48)),
+                )
+            x = max(avail.x(), min(self.x(), avail.x() + avail.width() - self.width()))
+            y = max(avail.y(), min(self.y(), avail.y() + avail.height() - self.height()))
+            self.move(x, y)
         self.show()
         self.raise_()
         self.activateWindow()
+        if self.engine is not None:
+            self.engine.set_ui_visible(True)
         if self._last_snapshot is not None:
             self._update_snapshot_ui(self._last_snapshot)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.engine is not None:
+            self.engine.set_ui_visible(True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if self.engine is not None:
+            self.engine.set_ui_visible(False)
 
     def _refresh_whisper_models_ui(self) -> None:
         self.cmb_whisper_model.blockSignals(True)
@@ -968,6 +1149,8 @@ class MainWindow(QMainWindow):
         # Only allow enabling dictation shortcut after selected Whisper model is downloaded
         self.btn_apply_hotkey.setEnabled(downloaded)
         self.btn_test_dictate.setEnabled(downloaded)
+        self.btn_load_ram.setEnabled(downloaded)
+        self.btn_unload_ram.setEnabled(bool(self.dictation.engine.loaded_model_id))
         if not downloaded and not self.cfg.dictation_enabled:
             self.lbl_hotkey_status.setText("Download the selected Whisper model first to enable shortcut.")
             self.lbl_hotkey_status.setStyleSheet("color: #FBBF24; font-size: 12px;")
@@ -1067,13 +1250,29 @@ class MainWindow(QMainWindow):
         self.lbl_hotkey_status.setText("● Shortcut disabled")
         self.lbl_hotkey_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
 
+    def _on_pause_changed(self, value: int) -> None:
+        self.lbl_pause.setText(f"{value} ms")
+        self.cfg.dictation_pause_ms = int(value)
+        self._save_timer.start()
+
     def _save_dictation_opts(self) -> None:
         self.cfg.whisper_language = self.cmb_lang.currentData() or "auto"
         self.cfg.dictation_input_mode = self.cmb_input_src.currentData() or "auto"
+        self.cfg.dictation_realtime_mode = self.cb_realtime.isChecked()
         self.cfg.dictation_auto_paste = self.cb_auto_paste.isChecked()
         self.cfg.dictation_shift_paste = self.cb_shift_paste.isChecked()
         self.cfg.dictation_restore_clipboard = self.cb_restore_clip.isChecked()
         save_config(self.cfg)
+
+    def _on_ram_status_changed(self, loaded_id: str) -> None:
+        if loaded_id:
+            self.lbl_ram_status.setText(f"● Loaded in RAM: {loaded_id}")
+            self.lbl_ram_status.setStyleSheet("color: #22C55E; font-weight: 600; font-size: 12px;")
+            self.btn_unload_ram.setEnabled(True)
+        else:
+            self.lbl_ram_status.setText("○ RAM: Not loaded (auto-loads when dictation starts)")
+            self.lbl_ram_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
+            self.btn_unload_ram.setEnabled(False)
 
     def _on_dictation_status(self, state: str, message: str, level: float) -> None:
         self.lbl_dict_state.setText(f"Status: {message}")
@@ -1084,7 +1283,7 @@ class MainWindow(QMainWindow):
             "error": "#F59E0B",
         }.get(state, "#94A3B8")
         self.lbl_dict_state.setStyleSheet(f"color: {color}; font-weight: 600;")
-        self.btn_test_dictate.setText("Stop & Transcribe" if state == "listening" else "Start / Stop Dictation Now")
+        self.btn_test_dictate.setText("Stop && Transcribe" if state == "listening" else "Start / Stop Dictation Now")
         self._hud.show_state(state, message, level)
 
     def _on_dictation_transcript(self, text: str, detail: str) -> None:

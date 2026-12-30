@@ -11,9 +11,11 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="20dp">
+        android:paddingHorizontal="18dp"
+        android:paddingTop="14dp"
+        android:paddingBottom="24dp">
 
-        <!-- Header -->
+        <!-- Studio Header Bar -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -36,107 +38,189 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:letterSpacing="-0.02"
                     android:text="Virtual Mic"
                     android:textColor="@color/vm_text_primary"
-                    android:textSize="24sp"
+                    android:textSize="21sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/text_account"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:textColor="@color/vm_text_secondary"
-                    android:textSize="13sp" />
+                    android:textSize="12.5sp" />
             </LinearLayout>
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_logout"
-                style="@style/Widget.Material3.Button.TextButton"
+                style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="36dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="14dp"
                 android:text="Sign Out"
                 android:textAllCaps="false"
-                android:textColor="@color/vm_text_secondary" />
+                android:textColor="@color/vm_text_secondary"
+                android:textSize="12sp"
+                app:cornerRadius="10dp"
+                app:strokeColor="@color/vm_border" />
         </LinearLayout>
 
-        <!-- Status Pill -->
-        <TextView
-            android:id="@+id/text_status_pill"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="20dp"
-            android:background="@drawable/bg_pill"
-            android:paddingHorizontal="18dp"
-            android:paddingVertical="8dp"
-            android:text="● Ready — Tap mic to start"
-            android:textColor="@color/vm_text_primary"
-            android:textSize="13sp"
-            android:textStyle="bold" />
-
-        <!-- Big Mic Toggle Button + Live Level Ring -->
-        <FrameLayout
-            android:layout_width="220dp"
-            android:layout_height="220dp"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="20dp">
-
-            <View
-                android:id="@+id/view_level_ring"
-                android:layout_width="170dp"
-                android:layout_height="170dp"
-                android:layout_gravity="center"
-                android:alpha="0"
-                android:background="@drawable/bg_mic_ring" />
-
-            <ImageButton
-                android:id="@+id/btn_mic_toggle"
-                android:layout_width="156dp"
-                android:layout_height="156dp"
-                android:layout_gravity="center"
-                android:background="@drawable/bg_mic_idle"
-                android:contentDescription="Toggle Virtual Microphone"
-                android:elevation="8dp"
-                android:padding="44dp"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_mic" />
-        </FrameLayout>
-
-        <TextView
-            android:id="@+id/text_mic_hint"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="4dp"
-            android:text="Tap once to keep mic ON continuously"
-            android:textColor="@color/vm_text_secondary"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/text_stats"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="6dp"
-            android:text="00:00  •  RTT -- ms"
-            android:textColor="@color/vm_cyan"
-            android:textSize="13sp"
-            android:textStyle="bold" />
-
-        <!-- Active Nodes Card -->
+        <!-- Hero Mic Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_card"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingHorizontal="16dp"
+            android:paddingTop="18dp"
+            android:paddingBottom="18dp">
+
+            <!-- Clean Deterministic Status Pill -->
+            <TextView
+                android:id="@+id/text_status_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_pill"
+                android:paddingHorizontal="16dp"
+                android:paddingVertical="7dp"
+                android:text="● Ready"
+                android:textColor="@color/vm_text_primary"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <!-- Silky 60fps AudioPulseView Visualizer + Mic Toggle -->
+            <FrameLayout
+                android:layout_width="256dp"
+                android:layout_height="256dp"
+                android:layout_marginTop="6dp">
+
+                <com.kovence.virtualmic.ui.AudioPulseView
+                    android:id="@+id/audio_pulse_view"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <ImageButton
+                    android:id="@+id/btn_mic_toggle"
+                    android:layout_width="136dp"
+                    android:layout_height="136dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/bg_mic_idle"
+                    android:contentDescription="Toggle Virtual Microphone"
+                    android:elevation="10dp"
+                    android:padding="40dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_mic" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/text_mic_hint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Tap to keep microphone live in background"
+                android:textColor="@color/vm_text_secondary"
+                android:textSize="12.5sp" />
+
+            <!-- Sleek 2-Column Live Metrics Strip -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_device_row"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:paddingVertical="10dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:letterSpacing="0.08"
+                        android:text="DURATION"
+                        android:textColor="@color/vm_text_muted"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/text_metric_time"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="00:00"
+                        android:textColor="@color/vm_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_device_row"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:paddingVertical="10dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:letterSpacing="0.08"
+                        android:text="LATENCY (RTT)"
+                        android:textColor="@color/vm_text_muted"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/text_metric_rtt"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="-- ms"
+                        android:textColor="@color/vm_cyan"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Devices & Security Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="16dp">
 
             <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:letterSpacing="0.08"
+                android:text="DEVICES &amp; ACCESS"
+                android:textColor="@color/vm_text_muted"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <TextView
                 android:id="@+id/text_pc_header"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Active Nodes (0 Mobiles • 0 PCs)"
+                android:layout_marginTop="4dp"
+                android:text="0 Mobiles • 0 PCs online"
                 android:textColor="@color/vm_text_primary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -145,25 +229,24 @@
                 android:id="@+id/text_stream_source"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="No active stream right now"
-                android:textColor="@color/vm_cyan"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+                android:layout_marginTop="3dp"
+                android:text="No active stream"
+                android:textColor="@color/vm_text_secondary"
+                android:textSize="12sp" />
 
             <LinearLayout
                 android:id="@+id/container_devices"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="10dp"
                 android:orientation="vertical" />
         </LinearLayout>
 
-        <!-- Audio Quality Card -->
+        <!-- Audio Engine Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="16dp">
@@ -171,35 +254,37 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Audio Settings"
-                android:textColor="@color/vm_text_primary"
-                android:textSize="15sp"
+                android:letterSpacing="0.08"
+                android:text="AUDIO ENGINE"
+                android:textColor="@color/vm_text_muted"
+                android:textSize="10.5sp"
                 android:textStyle="bold" />
 
             <com.google.android.material.switchmaterial.SwitchMaterial
                 android:id="@+id/switch_voice_processing"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="6dp"
                 android:checked="true"
                 android:text="Voice noise suppression (AEC / NS)"
-                android:textColor="@color/vm_text_primary" />
+                android:textColor="@color/vm_text_primary"
+                android:textSize="13.5sp" />
 
             <com.google.android.material.switchmaterial.SwitchMaterial
                 android:id="@+id/switch_high_rate"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:checked="false"
-                android:text="High clarity 48 kHz (uses more mobile data)"
-                android:textColor="@color/vm_text_primary" />
+                android:text="High clarity 48 kHz (more data)"
+                android:textColor="@color/vm_text_primary"
+                android:textSize="13.5sp" />
         </LinearLayout>
 
-        <!-- Background Survival Checklist Card -->
+        <!-- Background Survival Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:layout_marginBottom="16dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="16dp">
@@ -207,9 +292,10 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Background Survival Protection"
-                android:textColor="@color/vm_text_primary"
-                android:textSize="15sp"
+                android:letterSpacing="0.08"
+                android:text="BACKGROUND GUARD"
+                android:textColor="@color/vm_text_muted"
+                android:textSize="10.5sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -217,9 +303,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:lineSpacingExtra="4dp"
+                android:lineSpacingExtra="5dp"
                 android:textColor="@color/vm_text_secondary"
-                android:textSize="13sp" />
+                android:textSize="12.5sp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -231,21 +317,26 @@
                     android:id="@+id/btn_battery_fix"
                     style="@style/Widget.Material3.Button.TonalButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="44dp"
                     android:layout_marginEnd="6dp"
                     android:layout_weight="1"
                     android:text="Disable Battery Kill"
-                    android:textAllCaps="false" />
+                    android:textAllCaps="false"
+                    android:textSize="12.5sp"
+                    app:cornerRadius="10dp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btn_oem_guide"
                     style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="44dp"
                     android:layout_marginStart="6dp"
                     android:layout_weight="1"
                     android:text="OEM Guide"
-                    android:textAllCaps="false" />
+                    android:textAllCaps="false"
+                    android:textSize="12.5sp"
+                    app:cornerRadius="10dp"
+                    app:strokeColor="@color/vm_border" />
             </LinearLayout>
         </LinearLayout>
 

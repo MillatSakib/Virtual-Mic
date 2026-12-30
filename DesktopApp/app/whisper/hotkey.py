@@ -144,11 +144,17 @@ def unregister_gnome_hotkey() -> tuple[bool, str]:
 
 
 class DictationIpcServer:
-    """Listens on a private Unix domain socket so the GNOME hotkey toggles dictation in <5ms."""
+    """Listens on a private Unix domain socket so hotkey & single-instance launcher respond in <5ms."""
 
-    def __init__(self, on_toggle: Callable[[], None], on_stop: Callable[[], None] | None = None):
+    def __init__(
+        self,
+        on_toggle: Callable[[], None],
+        on_stop: Callable[[], None] | None = None,
+        on_show: Callable[[], None] | None = None,
+    ):
         self._on_toggle = on_toggle
         self._on_stop = on_stop or on_toggle
+        self._on_show = on_show
         self._sock_path = ipc_socket_path()
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
@@ -191,6 +197,10 @@ class DictationIpcServer:
                     conn.sendall(b"OK\n")
                 elif data == "STOP":
                     self._on_stop()
+                    conn.sendall(b"OK\n")
+                elif data == "SHOW":
+                    if self._on_show is not None:
+                        self._on_show()
                     conn.sendall(b"OK\n")
                 else:
                     conn.sendall(b"PONG\n")

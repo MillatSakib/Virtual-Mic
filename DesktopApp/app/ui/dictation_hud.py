@@ -15,8 +15,9 @@ class DictationHud(QWidget):
             | Qt.WindowStaysOnTopHint
             | Qt.WindowDoesNotAcceptFocus,
         )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        # Solid opaque pill avoids GNOME XWayland alpha XVisual fallback bugs
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setStyleSheet("background-color: #0F172A;")
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -81,9 +82,14 @@ class DictationHud(QWidget):
             self.hide()
             return
 
-        # Fast path: during listening, only update meter bar value without CSS/layout churn
-        if state == "listening" and state == self._last_state and message == self._last_message:
+        # Fast path: during listening, avoid CSS reparses — only update text/meter!
+        if state == "listening" and state == self._last_state:
             self.meter.setValue(int(round(max(0.0, min(1.0, level)) * 100)))
+            if message != self._last_message:
+                self._last_message = message
+                self.lbl.setText(message)
+                self.adjustSize()
+                self._reposition()
             return
 
         self._hide_timer.stop()
@@ -128,6 +134,7 @@ class DictationHud(QWidget):
         if not screen:
             return
         geo = screen.availableGeometry()
-        x = geo.x() + (geo.width() - self.width()) // 2
-        y = geo.y() + 42
+        self.setMaximumWidth(max(240, geo.width() - 32))
+        x = geo.x() + max(0, (geo.width() - self.width()) // 2)
+        y = geo.y() + min(42, max(8, geo.height() // 20))
         self.move(x, y)

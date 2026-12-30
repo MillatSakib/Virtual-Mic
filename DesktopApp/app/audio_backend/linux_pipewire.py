@@ -67,8 +67,22 @@ class LinuxPipeWireBackend(VirtualMicBackend):
 
     def start(self, sample_rate: int = 16000) -> None:
         with self._lock:
+            new_rate = int(sample_rate)
+            # Fast path: keep existing PipeWire virtual mic node alive when switching sample rate!
+            # Only recycle the lightweight pw-cat feeder stream so apps never lose the mic device.
+            if self._source_node_id is not None and self._node_exists(self._source_node_id):
+                if new_rate == self._sample_rate and self._player_proc is not None and self._player_proc.poll() is None:
+                    self._running = True
+                    return
+                self._terminate_proc(self._player_proc)
+                self._player_proc = None
+                self._sample_rate = new_rate
+                self._start_player_locked(self._sample_rate)
+                self._running = True
+                return
+
             self._stop_locked()
-            self._sample_rate = int(sample_rate)
+            self._sample_rate = new_rate
 
             props = (
                 "{ "
@@ -94,13 +108,27 @@ class LinuxPipeWireBackend(VirtualMicBackend):
                 err = res.stderr.decode("utf-8", errors="ignore").strip()
                 raise RuntimeError(f"Failed to create PipeWire virtual mic node: {err}")
 
-            node_id = self._wait_for_node_id(self._source_node_name, timeout_sec=2.5)
+            node_id = self._wait_for_node_id(self._source_node_name, timeout_sec=3.0)
             if node_id is None:
                 raise RuntimeError(f"PipeWire node '{self._source_node_name}' did not appear.")
             self._source_node_id = node_id
 
             self._start_player_locked(self._sample_rate)
             self._running = True
+
+    def _node_exists(self, node_id: int) -> bool:
+        try:
+            res = subprocess.run(
+                ["pw-cli", "info", str(node_id)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
 
     def _wait_for_node_id(self, node_name: str, timeout_sec: float = 2.5) -> int | None:
         deadline = time.monotonic() + timeout_sec

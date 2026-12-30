@@ -64,6 +64,7 @@ class WhisperEngine:
         sample_rate: int = 16000,
         model_id: str = "base",
         language: str = "auto",
+        skip_vad: bool = False,
     ) -> str:
         if not pcm_s16le_mono:
             return ""
@@ -75,7 +76,8 @@ class WhisperEngine:
         audio = resample_to_16k(audio, sample_rate)
 
         # Skip pure silence fast
-        if float(np.sqrt(np.mean(audio * audio))) < 0.002:
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        if rms < 0.002:
             return ""
 
         lang_arg = None if (not language or language == "auto") else language
@@ -85,9 +87,28 @@ class WhisperEngine:
                 language=lang_arg,
                 beam_size=1,
                 best_of=1,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 400},
+                vad_filter=not skip_vad,
+                vad_parameters={
+                    "threshold": 0.35,
+                    "min_speech_duration_ms": 150,
+                    "min_silence_duration_ms": 500,
+                    "speech_pad_ms": 250,
+                },
                 condition_on_previous_text=False,
             )
             parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
-        return " ".join(parts).strip()
+            text = " ".join(parts).strip()
+
+            # Fallback retry without VAD if real speech energy exists (helps soft Bengali/phone mics)
+            if not skip_vad and not text and rms >= 0.008:
+                segments, _info = self._model.transcribe(
+                    audio,
+                    language=lang_arg,
+                    beam_size=1,
+                    best_of=1,
+                    vad_filter=False,
+                    condition_on_previous_text=False,
+                )
+                parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
+                text = " ".join(parts).strip()
+        return text

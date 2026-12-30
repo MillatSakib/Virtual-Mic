@@ -201,8 +201,9 @@ def type_text_at_cursor(
     if not auto_paste:
         return True, "Copied to clipboard"
 
-    # Give Wayland clipboard server a brief moment to advertise the selection
-    time.sleep(0.06)
+    # Brief settle so user fingers release hotkey modifiers (e.g. Ctrl+Alt+Space)
+    # and Wayland clipboard advertises the selection before Ctrl+V
+    time.sleep(0.14)
     pasted = _send_paste_uinput(shift=shift_paste)
     method = "uinput"
     if not pasted:

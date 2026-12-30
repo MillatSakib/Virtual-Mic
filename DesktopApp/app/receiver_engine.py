@@ -44,11 +44,13 @@ class ReceiverEngine:
         on_snapshot: Callable[[ReceiverSnapshot], None] | None = None,
         on_auth_lost: Callable[[str], None] | None = None,
         on_log: Callable[[str], None] | None = None,
+        on_stream_ended: Callable[[], None] | None = None,
     ):
         self.cfg = cfg
         self.on_snapshot = on_snapshot
         self.on_auth_lost = on_auth_lost or (lambda _m: None)
         self.on_log = on_log or (lambda _m: None)
+        self.on_stream_ended = on_stream_ended
 
         self.jitter = AdaptiveJitterBuffer(target_ms=cfg.jitter_target_ms, sample_rate=16000)
         self.dsp = AudioProcessor(
@@ -72,6 +74,7 @@ class ReceiverEngine:
         self._all_devices: list[dict] = []
         self._rtt_ms = 0
         self._vu_level = 0.0
+        self._vu_window_peak = 0.0
         self._last_error = ""
         self._running = False
         self._stop_event = threading.Event()
@@ -80,6 +83,11 @@ class ReceiverEngine:
         self._state_lock = threading.Lock()
         self._audio_tap_lock = threading.Lock()
         self._audio_tap: Callable[[bytes, int], None] | None = None
+        self._ui_visible = False
+
+    def set_ui_visible(self, visible: bool) -> None:
+        """Slows periodic stats polling when minimized to tray to eliminate GIL/UI contention."""
+        self._ui_visible = bool(visible)
 
     def set_audio_tap(self, callback: Callable[[bytes, int], None] | None) -> None:
         """Attach/detach a live PCM listener (used by Whisper dictation)."""
@@ -236,6 +244,11 @@ class ReceiverEngine:
         self._publisher_device_id = ""
         self.jitter.reset()
         self.on_log(f"Stream stopped ({data.get('reason', 'unknown')})")
+        if self.on_stream_ended is not None:
+            try:
+                self.on_stream_ended()
+            except Exception:
+                pass
         self._emit_snapshot()
 
     def _on_audio_frame(self, raw: bytes) -> None:
@@ -271,17 +284,24 @@ class ReceiverEngine:
             if self._streaming:
                 raw_pcm, _is_real = self.jitter.pop_chunk(frame_bytes)
                 processed, vu = self.dsp.process(raw_pcm)
-                self._vu_level = self._vu_level * 0.45 + vu * 0.55
+                if _is_real:
+                    # Track true peak across all 20ms frames so brief syllables never vanish
+                    if vu > self._vu_window_peak:
+                        self._vu_window_peak = vu
+                    self._vu_level = max(vu, self._vu_level * 0.86)
+                else:
+                    self._vu_level *= 0.86
                 with self._audio_tap_lock:
                     tap = self._audio_tap
                 if tap is not None and _is_real:
                     try:
-                        tap(processed, sr)
+                        tap(raw_pcm, sr)
                     except Exception:
                         pass
             else:
                 processed = bytes(frame_bytes)
-                self._vu_level *= 0.7
+                self._vu_level = 0.0
+                self._vu_window_peak = 0.0
 
             backend = self._backend
             if backend is not None and backend.is_running():
@@ -296,13 +316,25 @@ class ReceiverEngine:
                 next_tick = time.monotonic()
 
     def _stats_loop(self) -> None:
-        # 250ms interval cuts Qt/IPC overhead in half while keeping meters smooth
-        while not self._stop_event.wait(0.25):
+        # 55ms (~18Hz) while visible & streaming for buttery meter feed;
+        # 300ms when visible & idle; 1.5s when hidden in tray (zero GIL contention!)
+        while not self._stop_event.is_set():
+            if not self._ui_visible:
+                interval = 1.5
+            elif self._streaming:
+                interval = 0.055
+            else:
+                interval = 0.30
+            if self._stop_event.wait(interval):
+                break
             self._emit_snapshot()
 
     def _emit_snapshot(self) -> None:
         if not self.on_snapshot:
             return
+        # Consume peak since last snapshot so short speech peaks always reach the VU meter
+        level = max(self._vu_level, self._vu_window_peak) if self._streaming else 0.0
+        self._vu_window_peak = 0.0
         snap = ReceiverSnapshot(
             connected=self._connected,
             streaming=self._streaming,
@@ -311,7 +343,7 @@ class ReceiverEngine:
             publisher_device_id=self._publisher_device_id,
             sample_rate=self._sample_rate,
             rtt_ms=self._rtt_ms,
-            vu_level=self._vu_level,
+            vu_level=level,
             backend_name=self._backend.name if self._backend else "none",
             virtual_device_name=self._backend.virtual_device_name if self._backend else "Not started",
             desktop_count=self._desktop_count,

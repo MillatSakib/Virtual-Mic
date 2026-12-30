@@ -39,3 +39,37 @@ def test_download_model_progress_tqdm_compat():
         path = download_model("tiny", on_progress=lambda pct, msg: events.append((pct, msg)))
         assert path.exists()
         assert events[-1][0] == 100
+
+
+def test_speech_chunker_emits_on_pause_and_max_window():
+    import numpy as np
+    from app.whisper.dictation_controller import SpeechChunker
+
+    sr = 16000
+    chunker = SpeechChunker(pause_sec=0.5, max_chunk_sec=2.0, speech_rms=0.01)
+    loud = (np.ones(320, dtype=np.float32) * 0.2 * 32767).astype("<i2").tobytes()  # 20ms
+    quiet = bytes(640)  # 20ms
+
+    # Pure silence emits nothing
+    for _ in range(40):
+        assert chunker.push(quiet, sr, 0.0) is None
+
+    # 1.0s speech followed by 0.6s pause emits a phrase chunk
+    emitted = None
+    for _ in range(50):
+        assert chunker.push(loud, sr, 0.2) is None
+    for _ in range(30):
+        res = chunker.push(quiet, sr, 0.0)
+        if res is not None:
+            emitted = res
+            break
+    assert emitted is not None and len(emitted) >= 32000
+
+    # Continuous speech beyond max_chunk_sec emits automatically without waiting for pause
+    emitted_max = None
+    for _ in range(110):  # 2.2s continuous
+        res = chunker.push(loud, sr, 0.2)
+        if res is not None:
+            emitted_max = res
+            break
+    assert emitted_max is not None and len(emitted_max) > 0

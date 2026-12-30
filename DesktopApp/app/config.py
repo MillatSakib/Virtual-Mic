@@ -69,6 +69,9 @@ class AppConfig:
     dictation_auto_paste: bool = True
     dictation_shift_paste: bool = False  # Ctrl+Shift+V for terminals
     dictation_restore_clipboard: bool = True
+    dictation_realtime_mode: bool = True
+    dictation_pause_ms: int = 650
+    dictation_max_chunk_sec: float = 4.5
 
 
 def _try_keyring_get(key: str) -> str | None:

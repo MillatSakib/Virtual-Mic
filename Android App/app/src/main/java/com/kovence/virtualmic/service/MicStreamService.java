@@ -77,7 +77,7 @@ public final class MicStreamService extends Service {
     private volatile String currentDeviceName = "";
     private volatile int rttMs = 0;
     private volatile float lastRms = 0f;
-    private volatile String statusText = "Starting...";
+    private volatile String statusText = "Ready";
     private volatile String authExpiredMessage = "";
     private volatile String deviceBlockedMessage = "";
     private long startElapsedRealtime = 0L;
@@ -344,7 +344,7 @@ public final class MicStreamService extends Service {
                     sc.emitAudioFrame(frame);
                 }
                 long now = SystemClock.uptimeMillis();
-                if (now - lastUiPushMs >= 90 && !clients.isEmpty()) {
+                if (now - lastUiPushMs >= 45 && !clients.isEmpty()) {
                     lastUiPushMs = now;
                     pushStateToClients();
                 }
@@ -369,7 +369,13 @@ public final class MicStreamService extends Service {
         userStopped = true;
         streaming = false;
         socketConnected = false;
+        anyStreaming = false;
+        publisherName = "";
+        publisherPlatform = "";
+        statusText = "Ready";
         lastRms = 0f;
+        startElapsedRealtime = 0L;
+        lastNotifKey = "";
         store.updateStreamingDesired(false);
         mainHandler.removeCallbacks(tickerRunnable);
 
