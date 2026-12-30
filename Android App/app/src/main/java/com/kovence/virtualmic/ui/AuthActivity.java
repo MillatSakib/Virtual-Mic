@@ -96,6 +96,7 @@ public class AuthActivity extends AppCompatActivity {
 
                 SecureTokenStore.State updated = store.load();
                 updated.serverUrl = AuthApiClient.normalizeServerUrl(server);
+                updated.deviceId = current.deviceId;
                 updated.deviceName = finalDeviceName;
                 updated.email = session.email;
                 updated.displayName = session.displayName;

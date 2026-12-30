@@ -14,15 +14,15 @@ def create_backend(preferred: str = "auto", windows_output_device: str = "") -> 
     choice = (preferred or "auto").strip().lower()
     system = platform.system().lower()
 
+    if choice == "windows":
+        return WindowsWasapiBackend(output_device_name=windows_output_device)
+    if "windows" in system:
+        return WindowsWasapiBackend(output_device_name=windows_output_device)
+
     if choice == "pipewire":
         return LinuxPipeWireBackend()
     if choice == "pulse":
         return LinuxPulseBackend()
-    if choice == "windows":
-        return WindowsWasapiBackend(output_device_name=windows_output_device)
-
-    if "windows" in system:
-        return WindowsWasapiBackend(output_device_name=windows_output_device)
 
     if is_pipewire_available():
         return LinuxPipeWireBackend()
@@ -30,6 +30,6 @@ def create_backend(preferred: str = "auto", windows_output_device: str = "") -> 
         return LinuxPulseBackend()
 
     raise RuntimeError(
-        "No supported virtual mic backend found. On Ubuntu, ensure PipeWire (pw-loopback, pw-cat) "
-        "or PulseAudio (pactl, pacat) is running."
+        "No supported virtual mic backend found. On Ubuntu, ensure PipeWire (pw-cli, pw-cat) "
+        "or PulseAudio (pactl, pacat) is running. On Windows, install VB-CABLE and sounddevice."
     )

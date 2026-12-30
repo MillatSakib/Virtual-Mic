@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -22,10 +23,13 @@ import android.os.PowerManager;
 import android.os.RemoteException;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import com.google.android.material.snackbar.Snackbar;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -78,10 +82,13 @@ public class MainActivity extends AppCompatActivity {
     // Single-source-of-truth UI state
     private boolean isStreaming = false;
     private boolean serviceConnected = false;
+    private boolean lastConnToastState = false;
     private boolean remoteAnyStreaming = false;
     private String remotePublisherName = "";
     private String remotePublisherPlatform = "";
+    private String remotePublisherDeviceId = "";
     private int lastDesktopCount = 0;
+    private long localStopCooldownUntilMs = 0L;
 
     private boolean serviceBound = false;
     private boolean activityVisible = false;
@@ -301,11 +308,19 @@ public class MainActivity extends AppCompatActivity {
             stopIntent.setAction(ServiceIpc.ACTION_STOP);
             startService(stopIntent);
         }
+        boolean wasLive = isStreaming || lastConnToastState;
         isStreaming = false;
         serviceConnected = false;
+        lastConnToastState = false;
         remoteAnyStreaming = false;
         remotePublisherName = "";
+        remotePublisherDeviceId = "";
+        localStopCooldownUntilMs = android.os.SystemClock.elapsedRealtime() + 4500L;
+        lastDevicesSignature = "";
         renderMicVisuals(0f, 0L, 0);
+        if (wasLive) {
+            showStatusToast("● Disconnected", false);
+        }
     }
 
     private void applyServiceState(Bundle b) {
@@ -324,16 +339,31 @@ public class MainActivity extends AppCompatActivity {
         String authExpired = b.getString(ServiceIpc.KEY_AUTH_EXPIRED, "");
         String deviceBlocked = b.getString(ServiceIpc.KEY_DEVICE_BLOCKED, "");
 
+        boolean nowConnected = streaming && connected;
+        if (streaming && nowConnected && !lastConnToastState) {
+            lastConnToastState = true;
+            showStatusToast("● Connected to server", true);
+        } else if (streaming && !nowConnected && lastConnToastState) {
+            lastConnToastState = false;
+            showStatusToast("● Disconnected — reconnecting...", false);
+        } else if (!streaming) {
+            lastConnToastState = false;
+        }
         isStreaming = streaming;
-        serviceConnected = streaming && connected;
+        serviceConnected = nowConnected;
         lastDesktopCount = desktopCount;
 
-        // Only update live stream source from service while actively streaming (avoids stale state on launch!)
+        // Only update live stream source from service while actively streaming (avoids stale state on launch/stop!)
         if (streaming) {
+            localStopCooldownUntilMs = 0L;
             remoteAnyStreaming = anyStreaming;
             remotePublisherName = pubName;
             remotePublisherPlatform = pubPlatform;
             renderDevicesList(mobileCount, desktopCount, allDevicesJson, anyStreaming, pubName, pubPlatform);
+        } else {
+            remoteAnyStreaming = false;
+            remotePublisherName = "";
+            remotePublisherDeviceId = "";
         }
 
         renderMicVisuals(rms, elapsed, rttMs);
@@ -362,26 +392,32 @@ public class MainActivity extends AppCompatActivity {
                 bgColor = Color.parseColor("#22F59E0B");
                 strokeColor = Color.parseColor("#55F59E0B");
             } else if (lastDesktopCount > 0) {
-                text = "● LIVE • Streaming to " + lastDesktopCount + " PC" + (lastDesktopCount == 1 ? "" : "s");
+                text = "● Connected • Streaming";
                 textColor = Color.parseColor("#6EE7B7");
                 bgColor = Color.parseColor("#2210B981");
                 strokeColor = Color.parseColor("#5510B981");
             } else {
-                text = "● Mic Live • Waiting for PC";
+                text = "● Connected • Waiting for PC";
                 textColor = Color.parseColor("#7DD3FC");
                 bgColor = Color.parseColor("#2238BDF8");
                 strokeColor = Color.parseColor("#5538BDF8");
             }
-        } else if (remoteAnyStreaming && remotePublisherName != null && !remotePublisherName.isEmpty()) {
-            text = "● Live on " + remotePublisherName;
-            textColor = Color.parseColor("#FCD34D");
-            bgColor = Color.parseColor("#22F59E0B");
-            strokeColor = Color.parseColor("#55F59E0B");
         } else {
-            text = "● Ready";
-            textColor = Color.parseColor("#CBD5E1");
-            bgColor = Color.parseColor("#FF151F35");
-            strokeColor = Color.parseColor("#FF253452");
+            String selfId = store != null ? store.load().deviceId : "";
+            boolean otherPhoneLive = remoteAnyStreaming
+                    && remotePublisherName != null && !remotePublisherName.isEmpty()
+                    && (remotePublisherDeviceId == null || !remotePublisherDeviceId.equals(selfId));
+            if (otherPhoneLive) {
+                text = "● Let's Connect • Live on " + remotePublisherName;
+                textColor = Color.parseColor("#FCD34D");
+                bgColor = Color.parseColor("#22F59E0B");
+                strokeColor = Color.parseColor("#55F59E0B");
+            } else {
+                text = "● Let's Connect";
+                textColor = Color.parseColor("#CBD5E1");
+                bgColor = Color.parseColor("#FF151F35");
+                strokeColor = Color.parseColor("#FF253452");
+            }
         }
 
         GradientDrawable pillBg = new GradientDrawable();
@@ -502,18 +538,22 @@ public class MainActivity extends AppCompatActivity {
             final boolean online = dev.optBoolean("online", false);
             final boolean devLive = dev.optBoolean("streaming", false);
             final boolean blocked = dev.optBoolean("blocked", false);
+            final boolean micAllowed = dev.optBoolean("micAllowed", true);
             final boolean isSelf = selfId != null && selfId.equals(devId);
 
             LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.HORIZONTAL);
-            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setOrientation(LinearLayout.VERTICAL);
             card.setBackgroundResource(R.drawable.bg_device_row);
-            card.setPadding((int) (12 * d), (int) (10 * d), (int) (10 * d), (int) (10 * d));
+            card.setPadding((int) (12 * d), (int) (10 * d), (int) (12 * d), (int) (10 * d));
             LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             );
             cardLp.bottomMargin = (int) (8 * d);
             card.setLayoutParams(cardLp);
+
+            LinearLayout topRow = new LinearLayout(this);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
 
             // Colored status dot
             TextView dot = new TextView(this);
@@ -526,7 +566,7 @@ public class MainActivity extends AppCompatActivity {
             else dotColor = Color.parseColor("#475569");
             dot.setTextColor(dotColor);
             dot.setPadding(0, 0, (int) (10 * d), 0);
-            card.addView(dot);
+            topRow.addView(dot);
 
             // Name + badges + subtitle column
             LinearLayout infoCol = new LinearLayout(this);
@@ -553,10 +593,21 @@ public class MainActivity extends AppCompatActivity {
                 titleRow.addView(makeBadge("Blocked", Color.parseColor("#FCA5A5"), Color.parseColor("#22EF4444"), Color.parseColor("#55EF4444")));
             } else if (devLive) {
                 titleRow.addView(makeBadge("LIVE", Color.parseColor("#6EE7B7"), Color.parseColor("#2210B981"), Color.parseColor("#5510B981")));
+            } else if ("desktop".equals(role) && !micAllowed) {
+                titleRow.addView(makeBadge("Mic OFF", Color.parseColor("#FCD34D"), Color.parseColor("#22F59E0B"), Color.parseColor("#55F59E0B")));
             }
 
             TextView subTv = new TextView(this);
-            String stateWord = blocked ? "Blocked from account" : (devLive ? "Streaming audio" : (online ? "Online" : "Offline"));
+            String stateWord;
+            if (blocked) {
+                stateWord = "Blocked from account";
+            } else if (devLive) {
+                stateWord = "Streaming audio";
+            } else if ("desktop".equals(role) && online) {
+                stateWord = micAllowed ? "Online • Listening enabled" : "Online • Mic paused";
+            } else {
+                stateWord = online ? "Online" : "Offline";
+            }
             String platNice = plat.isEmpty() ? role : (Character.toUpperCase(plat.charAt(0)) + plat.substring(1));
             subTv.setText(platNice + " • " + stateWord);
             subTv.setTextColor(ContextCompat.getColor(this, R.color.vm_text_muted));
@@ -564,28 +615,102 @@ public class MainActivity extends AppCompatActivity {
 
             infoCol.addView(titleRow);
             infoCol.addView(subTv);
-            card.addView(infoCol, infoLp);
+            topRow.addView(infoCol, infoLp);
+            card.addView(topRow);
 
             if (!isSelf && !devId.isEmpty()) {
+                LinearLayout actionsRow = new LinearLayout(this);
+                actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+                actionsRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                actionsLp.topMargin = (int) (8 * d);
+                actionsRow.setLayoutParams(actionsLp);
+
+                if ("desktop".equals(role) && !blocked) {
+                    MaterialButton micBtn = new MaterialButton(this);
+                    micBtn.setText(micAllowed ? "Mic ON" : "Mic OFF");
+                    micBtn.setAllCaps(false);
+                    micBtn.setTextSize(11.5f);
+                    micBtn.setTypeface(null, Typeface.BOLD);
+                    micBtn.setTextColor(Color.WHITE);
+                    micBtn.setInsetTop(0);
+                    micBtn.setInsetBottom(0);
+                    micBtn.setMinWidth(0);
+                    micBtn.setMinimumWidth(0);
+                    micBtn.setMinHeight(0);
+                    micBtn.setMinimumHeight(0);
+                    micBtn.setCornerRadius((int) (8 * d));
+                    micBtn.setPadding((int) (12 * d), (int) (4 * d), (int) (12 * d), (int) (4 * d));
+                    micBtn.setBackgroundTintList(ColorStateList.valueOf(
+                            Color.parseColor(micAllowed ? "#059669" : "#B45309")
+                    ));
+                    micBtn.setStrokeColor(ColorStateList.valueOf(
+                            Color.parseColor(micAllowed ? "#10B981" : "#F59E0B")
+                    ));
+                    micBtn.setStrokeWidth(Math.max(1, (int) (0.8f * d)));
+                    micBtn.setOnClickListener(v -> performDeviceMicAccessAction(devId, devName, !micAllowed));
+                    LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, (int) (32 * d)
+                    );
+                    micLp.setMarginEnd((int) (8 * d));
+                    actionsRow.addView(micBtn, micLp);
+                }
+
+                if (!online) {
+                    MaterialButton removeBtn = new MaterialButton(this);
+                    removeBtn.setText("Remove");
+                    removeBtn.setAllCaps(false);
+                    removeBtn.setTextSize(11.5f);
+                    removeBtn.setTypeface(null, Typeface.BOLD);
+                    removeBtn.setInsetTop(0);
+                    removeBtn.setInsetBottom(0);
+                    removeBtn.setMinWidth(0);
+                    removeBtn.setMinimumWidth(0);
+                    removeBtn.setMinHeight(0);
+                    removeBtn.setMinimumHeight(0);
+                    removeBtn.setCornerRadius((int) (8 * d));
+                    removeBtn.setPadding((int) (14 * d), (int) (4 * d), (int) (14 * d), (int) (4 * d));
+                    removeBtn.setTextColor(Color.parseColor("#E2E8F0"));
+                    removeBtn.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#1E293B")));
+                    removeBtn.setStrokeColor(ColorStateList.valueOf(Color.parseColor("#475569")));
+                    removeBtn.setStrokeWidth(Math.max(1, (int) d));
+                    removeBtn.setOnClickListener(v -> confirmRemoveDevice(devId, devName, blocked));
+                    LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, (int) (32 * d)
+                    );
+                    rmLp.setMarginEnd((int) (8 * d));
+                    actionsRow.addView(removeBtn, rmLp);
+                }
+
                 MaterialButton btn = new MaterialButton(this);
                 btn.setText(blocked ? "Unblock" : "Block");
                 btn.setAllCaps(false);
-                btn.setTextSize(11f);
+                btn.setTextSize(11.5f);
+                btn.setTypeface(null, Typeface.BOLD);
+                btn.setTextColor(Color.WHITE);
                 btn.setInsetTop(0);
                 btn.setInsetBottom(0);
+                btn.setMinWidth(0);
+                btn.setMinimumWidth(0);
                 btn.setMinHeight(0);
                 btn.setMinimumHeight(0);
                 btn.setCornerRadius((int) (8 * d));
-                btn.setPadding((int) (12 * d), (int) (5 * d), (int) (12 * d), (int) (5 * d));
-                btn.setBackgroundTintList(ContextCompat.getColorStateList(
-                        this, blocked ? R.color.vm_green_dark : R.color.vm_red
+                btn.setPadding((int) (14 * d), (int) (4 * d), (int) (14 * d), (int) (4 * d));
+                btn.setBackgroundTintList(ColorStateList.valueOf(
+                        Color.parseColor(blocked ? "#059669" : "#DC2626")
                 ));
+                btn.setStrokeColor(ColorStateList.valueOf(
+                        Color.parseColor(blocked ? "#10B981" : "#EF4444")
+                ));
+                btn.setStrokeWidth(Math.max(1, (int) (0.8f * d)));
                 btn.setOnClickListener(v -> confirmToggleBlock(devId, devName, blocked));
                 LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, (int) (32 * d)
                 );
-                btnLp.setMarginStart((int) (8 * d));
-                card.addView(btn, btnLp);
+                actionsRow.addView(btn, btnLp);
+                card.addView(actionsRow);
             }
 
             containerDevices.addView(card);
@@ -603,6 +728,85 @@ public class MainActivity extends AppCompatActivity {
                 .setPositiveButton("Block", (d, w) -> performDeviceBlockAction(deviceId, deviceName, true))
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private void showStatusToast(String message, boolean isConnectedState) {
+        View root = findViewById(R.id.main);
+        if (root == null) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        float d = getResources().getDisplayMetrics().density;
+        Snackbar sb = Snackbar.make(root, message, Snackbar.LENGTH_SHORT);
+        View sbView = sb.getView();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(14 * d);
+        bg.setColor(Color.parseColor("#FF0F172A"));
+        bg.setStroke(
+                Math.max(1, (int) (1.2f * d)),
+                Color.parseColor(isConnectedState ? "#FF10B981" : "#FFF59E0B")
+        );
+        sbView.setBackground(bg);
+        TextView tv = sbView.findViewById(com.google.android.material.R.id.snackbar_text);
+        if (tv != null) {
+            tv.setTextColor(Color.parseColor(isConnectedState ? "#6EE7B7" : "#FCD34D"));
+            tv.setTypeface(null, Typeface.BOLD);
+            tv.setTextSize(13f);
+            tv.setGravity(Gravity.CENTER);
+        }
+        sb.show();
+    }
+
+    private void performDeviceMicAccessAction(String deviceId, String deviceName, boolean allow) {
+        final SecureTokenStore.State s = store.load();
+        if (!s.isLoggedIn() || s.serverUrl.isEmpty()) return;
+
+        new Thread(() -> {
+            try {
+                JSONObject json = presenceApi.setDeviceMicAccess(s.serverUrl, s.accessToken, deviceId, allow);
+                runOnUiThread(() -> showStatusToast(
+                        allow ? ("● Mic enabled for " + deviceName) : ("● Mic paused for " + deviceName),
+                        allow
+                ));
+                applyPresenceJson(json, true);
+            } catch (AuthApiClient.AuthException e) {
+                runOnUiThread(() -> Toast.makeText(
+                        this, "Failed: " + e.getMessage(), Toast.LENGTH_LONG
+                ).show());
+            }
+        }, "vmic-dev-mic").start();
+    }
+
+    private void confirmRemoveDevice(String deviceId, String deviceName, boolean currentlyBlocked) {
+        String msg = "Remove \"" + deviceName + "\" from the device list?\nIt will stay hidden until it comes online again.";
+        if (currentlyBlocked) {
+            msg += "\n\nNote: This device will remain blocked.";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Remove From List")
+                .setMessage(msg)
+                .setPositiveButton("Remove", (d, w) -> performDeviceRemoveAction(deviceId, deviceName))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void performDeviceRemoveAction(String deviceId, String deviceName) {
+        final SecureTokenStore.State s = store.load();
+        if (!s.isLoggedIn() || s.serverUrl.isEmpty()) return;
+
+        new Thread(() -> {
+            try {
+                JSONObject json = presenceApi.removeDevice(s.serverUrl, s.accessToken, deviceId);
+                runOnUiThread(() -> Toast.makeText(
+                        this, "Removed " + deviceName + " from list", Toast.LENGTH_SHORT
+                ).show());
+                applyPresenceJson(json, true);
+            } catch (AuthApiClient.AuthException e) {
+                runOnUiThread(() -> Toast.makeText(
+                        this, "Remove failed: " + e.getMessage(), Toast.LENGTH_LONG
+                ).show());
+            }
+        }, "vmic-dev-remove").start();
     }
 
     private void performDeviceBlockAction(String deviceId, String deviceName, boolean block) {
@@ -666,22 +870,34 @@ public class MainActivity extends AppCompatActivity {
         JSONObject pub = obj.optJSONObject("publisher");
         final String pubName = pub != null ? pub.optString("deviceName", "") : "";
         final String pubPlatform = pub != null ? pub.optString("platform", "") : "";
+        final String pubDeviceId = pub != null ? pub.optString("deviceId", "") : "";
         final int dCount = obj.optInt("desktopCount", 0);
         final int mCount = obj.optInt("mobileCount", 0);
         JSONArray allDevs = obj.optJSONArray("allDevices");
         final String allJson = allDevs != null ? allDevs.toString() : "[]";
+        final String selfId = store != null ? store.load().deviceId : "";
 
         runOnUiThread(() -> {
             if (!activityVisible) return;
+            // Ignore stale server presence pointing to THIS phone while stopped/cooling down
+            boolean staleSelfLive = !isStreaming && anyLive
+                    && ((selfId != null && selfId.equals(pubDeviceId))
+                    || android.os.SystemClock.elapsedRealtime() < localStopCooldownUntilMs);
+            boolean effectiveLive = staleSelfLive ? false : anyLive;
+            String effectivePubName = staleSelfLive ? "" : pubName;
+            String effectivePubPlatform = staleSelfLive ? "" : pubPlatform;
+            String effectivePubDeviceId = staleSelfLive ? "" : pubDeviceId;
+
             if (!isStreaming) {
-                remoteAnyStreaming = anyLive;
-                remotePublisherName = pubName;
-                remotePublisherPlatform = pubPlatform;
+                remoteAnyStreaming = effectiveLive;
+                remotePublisherName = effectivePubName;
+                remotePublisherPlatform = effectivePubPlatform;
+                remotePublisherDeviceId = effectivePubDeviceId;
                 lastDesktopCount = dCount;
                 renderStatusPill();
             }
             if (!isStreaming || forceUpdate) {
-                renderDevicesList(mCount, dCount, allJson, anyLive, pubName, pubPlatform);
+                renderDevicesList(mCount, dCount, allJson, effectiveLive, effectivePubName, effectivePubPlatform);
             }
         });
     }

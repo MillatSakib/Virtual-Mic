@@ -56,6 +56,8 @@ public final class MicStreamService extends Service {
     private WifiManager.WifiLock wifiLock;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile boolean initialNetworkSeen = false;
+    private volatile long activeNetworkHandle = -1L;
     private AudioManager audioManager;
     private AudioManager.OnAudioFocusChangeListener focusListener;
 
@@ -95,8 +97,11 @@ public final class MicStreamService extends Service {
             }
             if (!clients.isEmpty()) {
                 pushStateToClients();
+                mainHandler.postDelayed(this, 1000);
+            } else {
+                // Sleep 5x longer when UI isn't bound (screen off) to save battery
+                mainHandler.postDelayed(this, 5000);
             }
-            mainHandler.postDelayed(this, 1000);
         }
     };
 
@@ -490,15 +495,38 @@ public final class MicStreamService extends Service {
         try {
             connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
             if (connectivityManager == null) return;
+            initialNetworkSeen = false;
+            activeNetworkHandle = -1L;
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(@NonNull Network network) {
-                    if (streaming && socketClient != null) {
-                        socketClient.reconnectNow();
+                    long handle = network.getNetworkHandle();
+                    if (!initialNetworkSeen) {
+                        initialNetworkSeen = true;
+                        activeNetworkHandle = handle;
+                        return;
+                    }
+                    if (handle != activeNetworkHandle) {
+                        activeNetworkHandle = handle;
+                        SocketStreamClient sc = socketClient;
+                        if (streaming && sc != null) {
+                            sc.forceReconnect("network_switch");
+                        }
+                    }
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    if (network.getNetworkHandle() == activeNetworkHandle) {
+                        activeNetworkHandle = -1L;
+                        SocketStreamClient sc = socketClient;
+                        if (streaming && sc != null) {
+                            sc.onNetworkLost();
+                        }
                     }
                 }
             };
-            connectivityManager.registerNetworkCallback(new NetworkRequest.Builder().build(), networkCallback);
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
         } catch (Exception e) {
             Log.w(TAG, "NetworkCallback skipped: " + e.getMessage());
         }
@@ -512,6 +540,8 @@ public final class MicStreamService extends Service {
             }
         }
         networkCallback = null;
+        initialNetworkSeen = false;
+        activeNetworkHandle = -1L;
     }
 
     private void registerAudioFocus() {

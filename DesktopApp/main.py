@@ -1,10 +1,13 @@
-"""Entry point for Virtual Mic Desktop App (single-instance safe)."""
+"""Entry point for Virtual Mic Desktop App (single-instance safe, Ubuntu + Windows)."""
 
 from __future__ import annotations
 
+import ctypes
+import platform
 import signal
 import sys
 
+from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication
 
 from app.config import load_config
@@ -15,15 +18,26 @@ from app.whisper.hotkey import send_ipc_command
 
 def main() -> int:
     start_minimized = "--minimized" in sys.argv or "--tray" in sys.argv
+    is_windows = platform.system().lower() == "windows"
 
-    # Prevent duplicate instances (App Menu click simply brings the running tray instance forward)
+    # Prevent duplicate instances (App Menu / Start Menu click focuses the running tray instance)
     if not start_minimized and send_ipc_command("SHOW", timeout_sec=0.5):
         return 0
 
+    if is_windows:
+        try:
+            # Ensure Windows groups taskbar icon under Virtual Mic logo instead of python.exe
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "com.kovence.virtualmic.desktop"
+            )
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName("Virtual Mic")
-    # Matches virtualmic.desktop on Wayland (app_id) while applicationName matches StartupWMClass on XWayland
-    app.setDesktopFileName("virtualmic")
+    if not is_windows:
+        # Matches virtualmic.desktop on Wayland (app_id) while applicationName matches StartupWMClass on XWayland
+        app.setDesktopFileName("virtualmic")
     app.setWindowIcon(create_app_icon())
     app.setQuitOnLastWindowClosed(False)
 
@@ -31,10 +45,11 @@ def main() -> int:
     window = MainWindow(cfg)
 
     def handle_sig(_signum, _frame):
-        window._quit_app()
+        QTimer.singleShot(0, window._quit_app)
 
     signal.signal(signal.SIGINT, handle_sig)
-    signal.signal(signal.SIGTERM, handle_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, handle_sig)
 
     if start_minimized and cfg.access_token and cfg.refresh_token:
         window.hide()

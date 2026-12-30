@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QComboBox,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QKeySequenceEdit,
     QLabel,
@@ -25,6 +26,7 @@ from PyQt5.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QTabWidget,
@@ -39,8 +41,9 @@ from ..receiver_engine import ReceiverEngine, ReceiverSnapshot
 from ..whisper.dictation_controller import DictationController
 from ..whisper.hotkey import (
     DictationIpcServer,
-    register_gnome_hotkey,
-    unregister_gnome_hotkey,
+    WindowsHotkeyManager,
+    register_global_hotkey,
+    unregister_global_hotkey,
 )
 from ..whisper.model_manager import (
     delete_model,
@@ -250,7 +253,7 @@ class MainWindow(QMainWindow):
         self._last_vdev_key = None
         self._last_conn_key = None
         self._last_vu_pct = -1
-        self._last_diag_text = ""
+        self._last_diag_vals: dict[str, str] = {}
         self._last_devices_sig = None
 
         self._save_timer = QTimer(self)
@@ -266,6 +269,8 @@ class MainWindow(QMainWindow):
             on_log=lambda m: self.sig_log.emit(m),
         )
         self.dictation.set_ram_callback(lambda mid: self.sig_ram_status.emit(mid or ""))
+        self._is_windows = "windows" in platform.system().lower()
+        self._win_hotkey = WindowsHotkeyManager(self.dictation.toggle) if self._is_windows else None
         self.ipc_server = DictationIpcServer(
             on_toggle=self.dictation.toggle,
             on_stop=self.dictation.stop_and_transcribe,
@@ -324,7 +329,7 @@ class MainWindow(QMainWindow):
 
         self._refresh_whisper_models_ui()
         if self.cfg.dictation_enabled and is_model_downloaded(self.cfg.whisper_model):
-            ok, msg = register_gnome_hotkey(self.cfg.dictation_hotkey)
+            ok, msg = register_global_hotkey(self.cfg.dictation_hotkey, win_manager=self._win_hotkey)
             if ok:
                 self.lbl_hotkey_status.setText(f"● Active: {self.cfg.dictation_hotkey}")
                 self.lbl_hotkey_status.setStyleSheet("color: #22C55E; font-weight: 600;")
@@ -448,10 +453,13 @@ class MainWindow(QMainWindow):
         sc_layout.setSpacing(8)
 
         self.lbl_conn_badge = QLabel("Connecting...")
+        self.lbl_conn_badge.setWordWrap(True)
         self.lbl_conn_badge.setStyleSheet("font-size: 16px; font-weight: 700; color: #FBBF24;")
         self.lbl_stream_info = QLabel("Waiting for mobile mic stream...")
+        self.lbl_stream_info.setWordWrap(True)
         self.lbl_stream_info.setStyleSheet("color: #94A3B8;")
         self.lbl_vdev = QLabel("Virtual Mic: initializing...")
+        self.lbl_vdev.setWordWrap(True)
         self.lbl_vdev.setStyleSheet("color: #38BDF8; font-weight: 600;")
 
         self.vu_bar = VuMeterWidget()
@@ -498,27 +506,30 @@ class MainWindow(QMainWindow):
         self.cb_tray.toggled.connect(self._on_tray_toggled)
 
         self.cmb_backend = QComboBox()
-        self.cmb_backend.addItems(["auto", "pipewire", "pulse", "windows"])
+        self.cmb_backend.addItems(["auto", "windows"] if self._is_windows else ["auto", "pipewire", "pulse", "windows"])
         idx = self.cmb_backend.findText(self.cfg.backend)
         if idx >= 0:
             self.cmb_backend.setCurrentIndex(idx)
+        elif self._is_windows:
+            self.cmb_backend.setCurrentIndex(0)
         self.cmb_backend.currentTextChanged.connect(self._on_backend_changed)
 
         self.cmb_win_dev = QComboBox()
-        if "windows" in platform.system().lower():
-            devs = WindowsWasapiBackend.list_output_devices()
-            self.cmb_win_dev.addItems(devs or ["Install VB-CABLE first"])
-            if self.cfg.windows_output_device:
-                widx = self.cmb_win_dev.findText(self.cfg.windows_output_device)
-                if widx >= 0:
-                    self.cmb_win_dev.setCurrentIndex(widx)
+        win_dev_row = QHBoxLayout()
+        if self._is_windows:
+            self._populate_windows_devices()
             self.cmb_win_dev.currentTextChanged.connect(self._on_win_dev_changed)
+            btn_refresh_dev = QPushButton("Refresh")
+            btn_refresh_dev.setFixedWidth(74)
+            btn_refresh_dev.clicked.connect(self._populate_windows_devices)
+            win_dev_row.addWidget(self.cmb_win_dev, 1)
+            win_dev_row.addWidget(btn_refresh_dev)
 
         form.addRow("Output Gain", gain_row)
         form.addRow("Jitter Buffer", jit_row)
         form.addRow("Audio Backend", self.cmb_backend)
-        if "windows" in platform.system().lower():
-            form.addRow("Windows Cable", self.cmb_win_dev)
+        if self._is_windows:
+            form.addRow("Windows Cable", win_dev_row)
         form.addRow("", self.cb_gate)
         form.addRow("", self.cb_tray)
 
@@ -546,14 +557,43 @@ class MainWindow(QMainWindow):
         nodes_layout.addWidget(self.devices_container)
         mic_layout.addWidget(nodes_card)
 
-        # Diagnostics card
+        # Diagnostics card — fixed equal-column grid so changing digits NEVER jitter the layout!
         diag_card = QFrame()
         diag_card.setObjectName("Card")
-        diag_layout = QVBoxLayout(diag_card)
-        diag_layout.setContentsMargins(16, 12, 16, 12)
-        self.lbl_diag = QLabel("RTT: -- ms | Buffer: -- ms | Frames: 0 | Dropped: 0 | PCs Online: 0")
-        self.lbl_diag.setStyleSheet("color: #CBD5E1; font-family: monospace; font-size: 12px;")
-        diag_layout.addWidget(self.lbl_diag)
+        diag_grid = QGridLayout(diag_card)
+        diag_grid.setContentsMargins(14, 10, 14, 10)
+        diag_grid.setHorizontalSpacing(10)
+        diag_grid.setVerticalSpacing(6)
+        self._diag_labels: dict[str, QLabel] = {}
+        diag_specs = [
+            ("rtt", "RTT", "-- ms", "#38BDF8"),
+            ("buffer", "BUFFER", "-- ms", "#E2E8F0"),
+            ("frames", "FRAMES", "0", "#E2E8F0"),
+            ("dropped", "DROPPED", "0", "#CBD5E1"),
+            ("mobiles", "MOBILES", "0", "#38BDF8"),
+            ("pcs", "PCS", "0", "#60A5FA"),
+        ]
+        for idx, (key, title_txt, init_val, val_color) in enumerate(diag_specs):
+            cell = QWidget()
+            cell.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            cell.setFixedHeight(32)
+            cell.setStyleSheet("background: transparent;")
+            cv = QVBoxLayout(cell)
+            cv.setContentsMargins(0, 0, 0, 0)
+            cv.setSpacing(1)
+            tl = QLabel(title_txt)
+            tl.setStyleSheet("color: #64748B; font-size: 9px; font-weight: 700; letter-spacing: 0.8px; background: transparent;")
+            vl = QLabel(init_val)
+            vl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            vl.setFixedHeight(16)
+            vl.setStyleSheet(
+                f"color: {val_color}; font-family: monospace; font-size: 12px; font-weight: 700; background: transparent;"
+            )
+            cv.addWidget(tl)
+            cv.addWidget(vl)
+            self._diag_labels[key] = vl
+            diag_grid.addWidget(cell, idx // 3, idx % 3)
+            diag_grid.setColumnStretch(idx % 3, 1)
         mic_layout.addWidget(diag_card)
 
         # Event log
@@ -846,13 +886,17 @@ class MainWindow(QMainWindow):
                 self.lbl_vdev.setText(f"Virtual Mic: {snap.virtual_device_name} [{snap.backend_name} • {snap.sample_rate} Hz]")
                 self.lbl_vdev.setStyleSheet("color: #38BDF8; font-weight: 600;")
 
-        conn_key = (snap.connected, snap.streaming, snap.publisher_name, snap.publisher_platform, snap.mobile_count, snap.virtual_device_name)
+        conn_key = (snap.connected, snap.streaming, snap.mic_allowed, snap.publisher_name, snap.publisher_platform, snap.mobile_count, snap.virtual_device_name)
         if conn_key != self._last_conn_key:
             self._last_conn_key = conn_key
             if not snap.connected:
                 self.lbl_conn_badge.setText("● Reconnecting to Server...")
                 self.lbl_conn_badge.setStyleSheet("font-size: 16px; font-weight: 700; color: #FBBF24;")
                 self.lbl_stream_info.setText(f"Server: {self.cfg.server_url}")
+            elif not snap.mic_allowed:
+                self.lbl_conn_badge.setText("● Connected — Mic Listening Paused")
+                self.lbl_conn_badge.setStyleSheet("font-size: 16px; font-weight: 700; color: #F59E0B;")
+                self.lbl_stream_info.setText("Disabled from your mobile app. Enable 'Mic ON' on phone to resume audio.")
             elif snap.streaming:
                 src_plat = f" ({snap.publisher_platform})" if snap.publisher_platform else ""
                 self.lbl_conn_badge.setText(f"● LIVE — Streaming from {snap.publisher_name}{src_plat}")
@@ -868,20 +912,26 @@ class MainWindow(QMainWindow):
 
         self._render_active_nodes(snap)
 
-        if snap.streaming:
+        if snap.streaming and snap.mic_allowed:
             self.vu_bar.set_level(snap.vu_level)
         else:
             self.vu_bar.reset()
 
         if snap.jitter:
-            diag_text = (
-                f"RTT: {snap.rtt_ms} ms | Buffer: {snap.jitter.buffered_ms:.0f}/{snap.jitter.target_ms} ms "
-                f"| Frames: {snap.jitter.received_frames} | Dropped: {snap.jitter.dropped_late_frames} "
-                f"| Mobiles: {snap.mobile_count} | PCs: {snap.desktop_count}"
-            )
-            if diag_text != self._last_diag_text:
-                self._last_diag_text = diag_text
-                self.lbl_diag.setText(diag_text)
+            updates = {
+                "rtt": f"{snap.rtt_ms} ms",
+                "buffer": f"{snap.jitter.buffered_ms:.0f}/{snap.jitter.target_ms} ms",
+                "frames": str(snap.jitter.received_frames),
+                "dropped": str(snap.jitter.dropped_late_frames),
+                "mobiles": str(snap.mobile_count),
+                "pcs": str(snap.desktop_count),
+            }
+            for key, val in updates.items():
+                if self._last_diag_vals.get(key) != val:
+                    self._last_diag_vals[key] = val
+                    lbl = self._diag_labels.get(key)
+                    if lbl is not None:
+                        lbl.setText(val)
 
     def _render_active_nodes(self, snap: ReceiverSnapshot) -> None:
         header_txt = (
@@ -911,6 +961,7 @@ class MainWindow(QMainWindow):
                     bool(d.get("online", False)),
                     bool(d.get("streaming", False)),
                     bool(d.get("blocked", False)),
+                    bool(d.get("micAllowed", True)),
                 )
                 for d in devices
             ),
@@ -952,12 +1003,15 @@ class MainWindow(QMainWindow):
             online = bool(d.get("online", False))
             streaming = bool(d.get("streaming", False))
             blocked = bool(d.get("blocked", False))
+            mic_allowed = bool(d.get("micAllowed", True))
             is_self = dev_id == self.cfg.device_id
 
             if blocked:
                 dot_color, badge = "#EF4444", "BLOCKED"
             elif streaming:
                 dot_color, badge = "#10B981", "LIVE"
+            elif role == "desktop" and not mic_allowed:
+                dot_color, badge = "#F59E0B", "Mic OFF"
             elif online:
                 dot_color, badge = ("#38BDF8" if role == "mobile" else "#60A5FA"), "Online"
             else:
@@ -976,10 +1030,23 @@ class MainWindow(QMainWindow):
                 f"<span style='color:{dot_color};font-weight:600;'>— {badge}</span>"
             )
             lbl.setTextFormat(Qt.RichText)
+            lbl.setWordWrap(True)
             lbl.setStyleSheet("font-size: 12px; background: transparent; border: none;")
             row.addWidget(lbl, 1)
 
             if not is_self and dev_id:
+                if not online:
+                    rm_btn = QPushButton("Remove")
+                    rm_btn.setFixedHeight(26)
+                    rm_btn.setStyleSheet(
+                        "padding: 2px 11px; font-size: 11px; border-radius: 7px; "
+                        "background-color: #1E293B; border: 1px solid #334155; color: #CBD5E1;"
+                    )
+                    rm_btn.clicked.connect(
+                        lambda _c, did=dev_id, dname=dev_name, blk=blocked: self._remove_device(did, dname, blk)
+                    )
+                    row.addWidget(rm_btn)
+
                 btn = QPushButton("Unblock" if blocked else "Block")
                 btn.setFixedHeight(26)
                 btn.setStyleSheet(
@@ -991,6 +1058,26 @@ class MainWindow(QMainWindow):
                 row.addWidget(btn)
 
             self.devices_layout.addWidget(row_frame)
+
+    def _remove_device(self, device_id: str, device_name: str, currently_blocked: bool) -> None:
+        note = "\n\nNote: This device will remain blocked." if currently_blocked else ""
+        ans = QMessageBox.question(
+            self,
+            "Remove From List",
+            f"Remove '{device_name}' from the device list?\nIt will stay hidden until it comes online again.{note}",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+
+        def worker():
+            try:
+                self.auth_client.remove_device(self.cfg, device_id)
+                self.sig_device_action_done.emit(True, f"Removed {device_name} from list (will reappear when online)")
+            except AuthError as exc:
+                self.sig_device_action_done.emit(False, f"Remove failed: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _toggle_device_block(self, device_id: str, device_name: str, currently_blocked: bool) -> None:
         if not currently_blocked:
@@ -1052,7 +1139,23 @@ class MainWindow(QMainWindow):
             if self.engine:
                 self._restart_engine()
 
+    def _populate_windows_devices(self) -> None:
+        self.cmb_win_dev.blockSignals(True)
+        self.cmb_win_dev.clear()
+        devs = WindowsWasapiBackend.list_output_devices()
+        if devs:
+            self.cmb_win_dev.addItems(devs)
+            if self.cfg.windows_output_device:
+                widx = self.cmb_win_dev.findText(self.cfg.windows_output_device)
+                if widx >= 0:
+                    self.cmb_win_dev.setCurrentIndex(widx)
+        else:
+            self.cmb_win_dev.addItem("Install VB-CABLE first")
+        self.cmb_win_dev.blockSignals(False)
+
     def _on_win_dev_changed(self, name: str) -> None:
+        if not name or name == "Install VB-CABLE first":
+            return
         self.cfg.windows_output_device = name
         save_config(self.cfg)
         if self.engine:
@@ -1231,7 +1334,7 @@ class MainWindow(QMainWindow):
             self.lbl_hotkey_status.setText("Press a key combination first (e.g. Ctrl+Alt+Space).")
             self.lbl_hotkey_status.setStyleSheet("color: #F87171; font-size: 12px;")
             return
-        ok, msg = register_gnome_hotkey(seq_str)
+        ok, msg = register_global_hotkey(seq_str, win_manager=self._win_hotkey)
         if ok:
             self.cfg.dictation_hotkey = seq_str
             self.cfg.dictation_enabled = True
@@ -1244,7 +1347,7 @@ class MainWindow(QMainWindow):
             self.lbl_hotkey_status.setStyleSheet("color: #F87171; font-size: 12px;")
 
     def _remove_dictation_hotkey(self) -> None:
-        unregister_gnome_hotkey()
+        unregister_global_hotkey(win_manager=self._win_hotkey)
         self.cfg.dictation_enabled = False
         save_config(self.cfg)
         self.lbl_hotkey_status.setText("● Shortcut disabled")
@@ -1300,6 +1403,8 @@ class MainWindow(QMainWindow):
             self.hide()
             return
         self._download_cancel.set()
+        if self._win_hotkey is not None:
+            self._win_hotkey.unregister()
         self.dictation.shutdown()
         self.ipc_server.stop()
         self._hud.hide()

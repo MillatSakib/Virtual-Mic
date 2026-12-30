@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import time
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QSizePolicy, QWidget
 
 
 class VuMeterWidget(QWidget):
@@ -14,6 +14,7 @@ class VuMeterWidget(QWidget):
         super().__init__(parent)
         self.setFixedHeight(22)
         self.setMinimumWidth(140)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         self._target = 0.0
         self._display = 0.0
@@ -27,6 +28,12 @@ class VuMeterWidget(QWidget):
 
         self._font = QFont("Inter", 9)
         self._font.setBold(True)
+
+    def sizeHint(self) -> QSize:
+        return QSize(240, 22)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(140, 22)
 
     def set_level(self, level_0_to_1: float) -> None:
         val = max(0.0, min(1.0, float(level_0_to_1)))

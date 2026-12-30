@@ -39,8 +39,8 @@ function createServerApp(customConfig = config) {
     perMessageDeflate: false,
     httpCompression: false,
     maxHttpBufferSize: 64 * 1024,
-    pingInterval: 10_000,
-    pingTimeout: 20_000,
+    pingInterval: 5_000,
+    pingTimeout: 7_000,
   });
 
   const gateway = attachSocketGateway({ io, db, config: customConfig });
@@ -58,6 +58,7 @@ function createServerApp(customConfig = config) {
     config: customConfig,
     getOnlineDevicesForUser: gateway.getOnlineDevicesForUser,
     kickBlockedDevice: gateway.kickBlockedDevice,
+    setDesktopMicAccess: gateway.setDesktopMicAccess,
     broadcastUserState: gateway.broadcastState,
   }));
 

@@ -1,7 +1,9 @@
 package com.kovence.virtualmic.auth;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.os.Build;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -14,6 +16,7 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.util.UUID;
 
 import javax.crypto.Cipher;
@@ -34,6 +37,8 @@ public final class SecureTokenStore {
     private static final int GCM_TAG_BITS = 128;
 
     private final File file;
+    private final String stableFallbackDeviceId;
+    private static volatile String cachedFallbackRandomId = null;
     private static State cachedState = null;
     private static long cachedLastMod = -1L;
     private static long cachedLength = -1L;
@@ -45,6 +50,39 @@ public final class SecureTokenStore {
             dir.mkdirs();
         }
         this.file = new File(dir, STORE_FILE);
+        this.stableFallbackDeviceId = computeStableAndroidDeviceId(context);
+    }
+
+    @SuppressLint("HardwareIds")
+    private static String computeStableAndroidDeviceId(Context context) {
+        try {
+            String androidId = Settings.Secure.getString(
+                    context.getContentResolver(),
+                    Settings.Secure.ANDROID_ID
+            );
+            if (androidId == null || androidId.trim().isEmpty() || "9774d56d682e549c".equals(androidId)) {
+                return null;
+            }
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(("vmic:" + androidId.trim()).getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                hex.append(String.format("%02x", digest[i] & 0xff));
+            }
+            return "and-" + hex;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String resolveDefaultDeviceId() {
+        if (stableFallbackDeviceId != null && !stableFallbackDeviceId.isEmpty()) {
+            return stableFallbackDeviceId;
+        }
+        if (cachedFallbackRandomId == null) {
+            cachedFallbackRandomId = "and-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        }
+        return cachedFallbackRandomId;
     }
 
     public static final class State {
@@ -121,7 +159,7 @@ public final class SecureTokenStore {
         }
         State state = new State();
         if (!file.exists()) {
-            state.deviceId = "and-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            state.deviceId = resolveDefaultDeviceId();
             state.deviceName = Build.MANUFACTURER + " " + Build.MODEL;
             return state;
         }
@@ -147,7 +185,7 @@ public final class SecureTokenStore {
             // Reset corrupt state cleanly
         }
         if (state.deviceId == null || state.deviceId.isEmpty()) {
-            state.deviceId = "and-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            state.deviceId = resolveDefaultDeviceId();
         }
         if (state.deviceName == null || state.deviceName.isEmpty()) {
             state.deviceName = Build.MANUFACTURER + " " + Build.MODEL;

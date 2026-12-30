@@ -23,6 +23,7 @@ class DictationHud(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
 
         self.pill = QFrame()
+        self.pill.setMinimumWidth(220)
         self.pill.setStyleSheet(
             """
             QFrame {

@@ -14,6 +14,7 @@ Real-time chunked Whisper dictation coordinator.
 
 from __future__ import annotations
 
+import platform
 import queue
 import shutil
 import subprocess
@@ -143,6 +144,7 @@ class DictationController:
         self._sample_rate = 16000
         self._source_label = ""
         self._local_proc: subprocess.Popen | None = None
+        self._local_sd_stream = None
         self._local_thread: threading.Thread | None = None
         self._stop_local = threading.Event()
         self._max_duration_timer: threading.Timer | None = None
@@ -315,6 +317,9 @@ class DictationController:
         self._emit_level(rms)
 
     def _start_local_mic(self, model_id: str) -> bool:
+        if platform.system().lower() == "windows":
+            return self._start_local_mic_windows(model_id)
+
         if shutil.which("pw-record") is None:
             msg = "pw-record not found for local PC microphone."
             self._on_status("error", msg, 0.0)
@@ -358,6 +363,42 @@ class DictationController:
 
         self._local_thread = threading.Thread(target=reader, name="vmic-dictate-rec", daemon=True)
         self._local_thread.start()
+        self._announce_listening(model_id)
+        return True
+
+    def _start_local_mic_windows(self, model_id: str) -> bool:
+        try:
+            import sounddevice as sd
+        except ImportError:
+            msg = "Install 'sounddevice' to record from Windows PC microphone."
+            self._on_status("error", msg, 0.0)
+            self._on_log(msg)
+            return False
+
+        self._stop_local.clear()
+        self._sample_rate = 16000
+        self._source_label = "PC Microphone"
+        try:
+            def _callback(indata, _frames, _time_info, _status):
+                if self._stop_local.is_set():
+                    return
+                self._on_pcm_frame(bytes(indata), 16000)
+
+            stream = sd.RawInputStream(
+                samplerate=16000,
+                blocksize=320,  # 20 ms @ 16 kHz mono int16
+                channels=1,
+                dtype="int16",
+                callback=_callback,
+            )
+            stream.start()
+            self._local_sd_stream = stream
+        except Exception as exc:
+            msg = f"Failed to start Windows mic: {exc}"
+            self._on_status("error", msg, 0.0)
+            self._on_log(msg)
+            return False
+
         self._announce_listening(model_id)
         return True
 
@@ -476,6 +517,14 @@ class DictationController:
 
     def _stop_local_mic(self) -> None:
         self._stop_local.set()
+        sd_stream = self._local_sd_stream
+        self._local_sd_stream = None
+        if sd_stream is not None:
+            try:
+                sd_stream.stop()
+                sd_stream.close()
+            except Exception:
+                pass
         proc = self._local_proc
         self._local_proc = None
         if proc is not None:

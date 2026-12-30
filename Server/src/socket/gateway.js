@@ -86,19 +86,22 @@ function attachSocketGateway({ io, db, config }) {
     }
 
     const registered = db.listDevices(userId);
-    const allDevices = registered.map((d) => {
-      const live = onlineByDeviceId.get(d.deviceId);
-      return {
-        deviceId: d.deviceId,
-        deviceName: live ? live.deviceName : d.deviceName,
-        platform: live ? live.platform : d.platform,
-        role: live ? live.role : d.role,
-        blocked: Boolean(d.blocked),
-        online: Boolean(live),
-        streaming: Boolean(live && live.streaming),
-        lastSeenAt: d.lastSeenAt,
-      };
-    });
+    const allDevices = registered
+      .filter((d) => !d.hidden || onlineByDeviceId.has(d.deviceId))
+      .map((d) => {
+        const live = onlineByDeviceId.get(d.deviceId);
+        return {
+          deviceId: d.deviceId,
+          deviceName: live ? live.deviceName : d.deviceName,
+          platform: live ? live.platform : d.platform,
+          role: live ? live.role : d.role,
+          blocked: Boolean(d.blocked),
+          micAllowed: d.micAllowed !== false,
+          online: Boolean(live),
+          streaming: Boolean(live && live.streaming),
+          lastSeenAt: d.lastSeenAt,
+        };
+      });
 
     return {
       streaming: Boolean(publisher),
@@ -118,23 +121,40 @@ function attachSocketGateway({ io, db, config }) {
   }
 
   // Hot-path optimization: iterate ONLY desktopSocketIds Set instead of scanning all devices
-  function emitToDesktops(userId, event, payload, { checkBackpressure = false } = {}) {
+  function emitToDesktops(userId, event, payload, { checkBackpressure = false, requireMicAllowed = false } = {}) {
     const state = userRooms.get(userId);
     if (!state || state.desktopSocketIds.size === 0) return;
 
     for (const socketId of state.desktopSocketIds) {
+      const meta = state.devices.get(socketId);
+      if (requireMicAllowed && meta && meta.micAllowed === false) continue;
+
       const targetSocket = io.sockets.sockets.get(socketId);
       if (!targetSocket || !targetSocket.connected) continue;
 
       if (checkBackpressure) {
         const buffered = getSocketBufferedAmount(targetSocket);
         if (buffered > config.maxSocketBufferedBytes) {
-          const meta = state.devices.get(socketId);
           if (meta) meta.droppedFrames += 1;
           continue;
         }
       }
       targetSocket.emit(event, payload);
+    }
+  }
+
+  function setDesktopMicAccess(userId, targetDeviceId, allowed) {
+    const state = userRooms.get(userId);
+    if (!state) return;
+    const isAllowed = Boolean(allowed);
+    for (const [socketId, meta] of state.devices) {
+      if (meta.deviceId === targetDeviceId) {
+        meta.micAllowed = isAllowed;
+        const sock = io.sockets.sockets.get(socketId);
+        if (sock && sock.connected) {
+          sock.emit('mic:access', { deviceId: targetDeviceId, allowed: isAllowed });
+        }
+      }
     }
   }
 
@@ -267,11 +287,35 @@ function attachSocketGateway({ io, db, config }) {
     }
 
     socket.join(room);
+
+    // Replace any stale/half-open socket from the exact same deviceId immediately
+    // (prevents ghost duplicates during Wi-Fi <-> Mobile Data or VPN switches).
+    const staleSocketIds = [];
+    for (const [existingSocketId, meta] of state.devices) {
+      if (existingSocketId !== socket.id && meta.deviceId === deviceId) {
+        staleSocketIds.push(existingSocketId);
+      }
+    }
+    for (const staleId of staleSocketIds) {
+      state.devices.delete(staleId);
+      state.desktopSocketIds.delete(staleId);
+      if (state.activePublisherSocketId === staleId) {
+        state.activePublisherSocketId = null;
+        state.streamConfig = null;
+      }
+      const staleSock = io.sockets.sockets.get(staleId);
+      if (staleSock) {
+        staleSock.disconnect(true);
+      }
+    }
+
+    const micAllowed = role === 'desktop' ? db.isDeviceMicAllowed(user.id, deviceId) : true;
     state.devices.set(socket.id, {
       deviceId,
       deviceName,
       platform,
       role,
+      micAllowed,
       connectedAt: Date.now(),
       droppedFrames: 0,
     });
@@ -280,6 +324,9 @@ function attachSocketGateway({ io, db, config }) {
     }
 
     db.upsertDevice({ userId: user.id, deviceId, deviceName, platform, role });
+    if (role === 'desktop') {
+      socket.emit('mic:access', { deviceId, allowed: micAllowed });
+    }
 
     console.log(`[ws] + ${role} connected | user=${user.email} device="${deviceName}" (${platform}) socket=${socket.id}`);
     broadcastState(user.id);
@@ -353,15 +400,16 @@ function attachSocketGateway({ io, db, config }) {
       const parsed = validateAudioFrame(raw);
       if (!parsed.ok) return;
 
-      emitToDesktops(user.id, 'audio:frame', parsed.buffer, { checkBackpressure: true });
+      emitToDesktops(user.id, 'audio:frame', parsed.buffer, { checkBackpressure: true, requireMicAllowed: true });
     });
 
     socket.on('disconnect', (reason) => {
-      console.log(`[ws] - ${role} disconnected | user=${user.email} device="${deviceName}" reason=${reason}`);
       const roomState = userRooms.get(user.id);
       if (!roomState) return;
+      // Ignore already-evicted sockets (replaced on network switch or kicked when blocked)
+      if (!roomState.devices.delete(socket.id)) return;
 
-      roomState.devices.delete(socket.id);
+      console.log(`[ws] - ${role} disconnected | user=${user.email} device="${deviceName}" reason=${reason}`);
       roomState.desktopSocketIds.delete(socket.id);
       if (roomState.activePublisherSocketId === socket.id) {
         roomState.activePublisherSocketId = null;
@@ -383,6 +431,7 @@ function attachSocketGateway({ io, db, config }) {
   return {
     getOnlineDevicesForUser,
     kickBlockedDevice,
+    setDesktopMicAccess,
     broadcastState,
     getStats,
   };

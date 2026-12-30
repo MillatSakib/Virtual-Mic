@@ -1,17 +1,22 @@
 """
 Cross-platform text injection into the currently focused application.
 
-On Ubuntu GNOME Wayland (where xdotool cannot reach native Wayland windows):
-  1. Copies transcribed text into the clipboard using wl-copy (or xclip on X11).
-  2. Emits Ctrl+V (or Ctrl+Shift+V for terminals) directly through Linux /dev/uinput
-     virtual keyboard (works in Chrome, VS Code, Terminal, Discord, Antigravity — zero sudo).
-  3. Optionally restores the user's previous clipboard contents after paste settles.
-Falls back to xdotool on X11 if /dev/uinput is unavailable.
+- Ubuntu GNOME Wayland / X11:
+  1. Copies transcribed UTF-8 text to clipboard via wl-copy (or xclip on X11).
+  2. Emits Ctrl+V (or Ctrl+Shift+V for terminals) via /dev/uinput (zero sudo),
+     falling back to xdotool on X11.
+  3. Optionally restores previous clipboard contents after paste settles.
+- Windows 10/11:
+  1. Uses Win32 CF_UNICODETEXT clipboard via ctypes (supports Bengali/Unicode natively,
+     thread-safe from worker threads).
+  2. Emits Ctrl+V (or Ctrl+Shift+V) via Win32 user32.SendInput with exact 64-bit
+     INPUT struct alignment.
+  3. Optionally restores previous clipboard contents after paste settles.
 """
 
 from __future__ import annotations
 
-import fcntl
+import ctypes
 import os
 import platform
 import shutil
@@ -19,6 +24,11 @@ import struct
 import subprocess
 import threading
 import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows does not ship fcntl
 
 # Linux input/uinput constants (x86_64)
 _UI_SET_EVBIT = 0x40045564
@@ -39,6 +49,15 @@ _KEY_V = 47
 _INPUT_EVENT = struct.Struct("llHHi")
 _UINPUT_SETUP = struct.Struct("HHHH80sI")
 
+# Win32 constants
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_VK_CONTROL = 0x11
+_VK_SHIFT = 0x10
+_VK_V = 0x56
+
 
 def _emit(fd: int, ev_type: int, code: int, value: int) -> None:
     os.write(fd, _INPUT_EVENT.pack(0, 0, ev_type, code, value))
@@ -49,7 +68,7 @@ def _sync(fd: int) -> None:
 
 
 def _send_paste_uinput(shift: bool = False) -> bool:
-    if not os.path.exists("/dev/uinput"):
+    if fcntl is None or not os.path.exists("/dev/uinput"):
         return False
     fd = -1
     try:
@@ -113,6 +132,149 @@ def _send_paste_xdotool(shift: bool = False) -> bool:
             check=False,
         )
         return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _win32_clipboard_get() -> str | None:
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_int
+        user32.GetClipboardData.argtypes = [ctypes.c_uint]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.restype = ctypes.c_int
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_int
+
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                break
+            time.sleep(0.02)
+        else:
+            return None
+        try:
+            handle = user32.GetClipboardData(_CF_UNICODETEXT)
+            if not handle:
+                return None
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return None
+            try:
+                return ctypes.wstring_at(ptr)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return None
+
+
+def _win32_clipboard_set(text: str) -> bool:
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_int
+        user32.EmptyClipboard.restype = ctypes.c_int
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.restype = ctypes.c_int
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_int
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+
+        raw = text.encode("utf-16-le") + b"\x00\x00"
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                break
+            time.sleep(0.02)
+        else:
+            return False
+        try:
+            if not user32.EmptyClipboard():
+                return False
+            handle = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(raw))
+            if not handle:
+                return False
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                kernel32.GlobalFree(handle)
+                return False
+            ctypes.memmove(ptr, raw, len(raw))
+            kernel32.GlobalUnlock(handle)
+            if not user32.SetClipboardData(_CF_UNICODETEXT, handle):
+                kernel32.GlobalFree(handle)
+                return False
+            return True
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
+def _send_paste_win32(shift: bool = False) -> bool:
+    try:
+        ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", ctypes.c_long),
+                ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ULONG_PTR),
+            ]
+
+        class _KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", ctypes.c_ushort),
+                ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ULONG_PTR),
+            ]
+
+        class _INPUT_UNION(ctypes.Union):
+            _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+        class _INPUT(ctypes.Structure):
+            _fields_ = [("type", ctypes.c_ulong), ("u", _INPUT_UNION)]
+
+        def _key_ev(vk: int, keyup: bool = False) -> _INPUT:
+            ev = _INPUT()
+            ev.type = _INPUT_KEYBOARD
+            ev.u.ki.wVk = vk
+            ev.u.ki.wScan = 0
+            ev.u.ki.dwFlags = _KEYEVENTF_KEYUP if keyup else 0
+            ev.u.ki.time = 0
+            ev.u.ki.dwExtraInfo = 0
+            return ev
+
+        seq = [_key_ev(_VK_CONTROL, False)]
+        if shift:
+            seq.append(_key_ev(_VK_SHIFT, False))
+        seq.append(_key_ev(_VK_V, False))
+        seq.append(_key_ev(_VK_V, True))
+        if shift:
+            seq.append(_key_ev(_VK_SHIFT, True))
+        seq.append(_key_ev(_VK_CONTROL, True))
+
+        arr = (_INPUT * len(seq))(*seq)
+        user32 = ctypes.windll.user32
+        user32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int]
+        user32.SendInput.restype = ctypes.c_uint
+        sent = user32.SendInput(len(seq), arr, ctypes.sizeof(_INPUT))
+        return sent == len(seq)
     except Exception:
         return False
 
@@ -191,7 +353,21 @@ def type_text_at_cursor(
         return False, "Empty text"
 
     if platform.system().lower() == "windows":
-        return False, "Copied text manually (Windows SendInput paste coming next)"
+        previous = _win32_clipboard_get() if (auto_paste and restore_clipboard) else None
+        if not _win32_clipboard_set(text):
+            return False, "Windows clipboard unavailable"
+        if not auto_paste:
+            return True, "Copied to clipboard"
+        time.sleep(0.14)
+        pasted = _send_paste_win32(shift=shift_paste)
+        if pasted and previous is not None:
+            def _restore_win():
+                time.sleep(0.45)
+                _win32_clipboard_set(previous)
+            threading.Thread(target=_restore_win, daemon=True).start()
+        if pasted:
+            return True, "Typed via SendInput"
+        return False, "Copied to clipboard (SendInput blocked by elevated window)"
 
     previous = _clipboard_get() if (auto_paste and restore_clipboard) else None
     copied = _clipboard_set(text.encode("utf-8"))

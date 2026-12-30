@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -21,8 +22,8 @@ import io.socket.client.Socket;
 import okhttp3.OkHttpClient;
 
 /**
- * Reliable Socket.IO client (WebSocket/TCP transport) with automatic reconnect,
- * silent access-token refresh, and real-time RTT probing.
+ * Reliable Socket.IO client (WebSocket/TCP transport) with instant network-switch
+ * failover, stale connection pool eviction, silent token refresh, and RTT probing.
  */
 public final class SocketStreamClient {
     private static final String TAG = "SocketStreamClient";
@@ -58,11 +59,13 @@ public final class SocketStreamClient {
     private volatile String refreshToken;
     private volatile boolean publishing = false;
     private volatile boolean closed = false;
+    private volatile boolean connected = false;
     private final AtomicBoolean refreshing = new AtomicBoolean(false);
 
     private Socket socket;
     private OkHttpClient httpClient;
-    private ScheduledExecutorService pingExecutor;
+    private ScheduledExecutorService executor;
+    private ScheduledFuture<?> pendingReconnect;
 
     public SocketStreamClient(
             String serverUrl,
@@ -84,20 +87,109 @@ public final class SocketStreamClient {
         this.listener = listener;
     }
 
+    private OkHttpClient ensureHttpClient() {
+        if (httpClient == null) {
+            httpClient = new OkHttpClient.Builder()
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(0, TimeUnit.MILLISECONDS)
+                    .writeTimeout(5, TimeUnit.SECONDS)
+                    .pingInterval(5, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(true)
+                    .build();
+        }
+        return httpClient;
+    }
+
+    private void ensureExecutor() {
+        if (executor == null || executor.isShutdown()) {
+            executor = Executors.newSingleThreadScheduledExecutor();
+        }
+    }
+
     public synchronized void connectAndPublish() {
         closed = false;
         publishing = true;
+        ensureExecutor();
         buildAndConnect();
         startPingLoop();
     }
 
-    public synchronized void reconnectNow() {
-        if (closed) return;
-        if (socket != null && !socket.connected()) {
+    /**
+     * Immediately drops any half-open/stale TCP socket bound to the previous network
+     * interface and establishes a fresh WebSocket on the new active network.
+     */
+    public synchronized void forceReconnect(String reason) {
+        if (closed || !publishing) return;
+        ensureExecutor();
+        if (pendingReconnect != null) {
+            pendingReconnect.cancel(false);
+            pendingReconnect = null;
+        }
+        pendingReconnect = executor.schedule(() -> doForceReconnect(reason), 150, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Called when the active default network is lost (e.g. Wi-Fi dropped before 4G took over).
+     * Immediately updates UI and clears zombie sockets so failover is instant when the next
+     * network becomes available.
+     */
+    public synchronized void onNetworkLost() {
+        if (closed || !publishing) return;
+        ensureExecutor();
+        if (pendingReconnect != null) {
+            pendingReconnect.cancel(false);
+            pendingReconnect = null;
+        }
+        executor.execute(() -> {
+            synchronized (SocketStreamClient.this) {
+                if (closed || !publishing) return;
+                Log.i(TAG, "Default network lost — clearing stale socket & pool");
+                teardownSocketOnly();
+                evictPoolQuietly();
+                if (connected) {
+                    connected = false;
+                    listener.onConnected(false);
+                }
+            }
+        });
+        // Safety fallback retry in case OS brings the route back without a fresh onAvailable
+        pendingReconnect = executor.schedule(() -> doForceReconnect("network_retry"), 2500, TimeUnit.MILLISECONDS);
+    }
+
+    private void doForceReconnect(String reason) {
+        synchronized (this) {
+            if (closed || !publishing) return;
+            pendingReconnect = null;
+            Log.i(TAG, "Forcing immediate reconnect (" + reason + ")");
+            teardownSocketOnly();
+            evictPoolQuietly();
+            if (connected) {
+                connected = false;
+                listener.onConnected(false);
+            }
+            buildAndConnect();
+        }
+    }
+
+    private void teardownSocketOnly() {
+        if (socket != null) {
             try {
-                socket.connect();
-            } catch (Exception e) {
-                Log.w(TAG, "Immediate reconnect failed: " + e.getMessage());
+                socket.off();
+                socket.disconnect();
+                socket.close();
+            } catch (Exception ignored) {
+            }
+            socket = null;
+        }
+    }
+
+    private void evictPoolQuietly() {
+        OkHttpClient hc = this.httpClient;
+        if (hc != null) {
+            try {
+                hc.dispatcher().cancelAll();
+                hc.connectionPool().evictAll();
+            } catch (Exception ignored) {
             }
         }
     }
@@ -112,9 +204,14 @@ public final class SocketStreamClient {
     public synchronized void disconnect(String reason) {
         closed = true;
         publishing = false;
-        if (pingExecutor != null) {
-            pingExecutor.shutdownNow();
-            pingExecutor = null;
+        connected = false;
+        if (pendingReconnect != null) {
+            pendingReconnect.cancel(false);
+            pendingReconnect = null;
+        }
+        if (executor != null) {
+            executor.shutdownNow();
+            executor = null;
         }
         if (socket != null) {
             try {
@@ -125,10 +222,16 @@ public final class SocketStreamClient {
                 }
             } catch (Exception ignored) {
             }
-            socket.off();
-            socket.disconnect();
-            socket.close();
-            socket = null;
+            teardownSocketOnly();
+        }
+        if (httpClient != null) {
+            try {
+                httpClient.dispatcher().cancelAll();
+                httpClient.connectionPool().evictAll();
+                httpClient.dispatcher().executorService().shutdown();
+            } catch (Exception ignored) {
+            }
+            httpClient = null;
         }
     }
 
@@ -149,31 +252,27 @@ public final class SocketStreamClient {
 
     private void buildAndConnect() {
         try {
-            httpClient = new OkHttpClient.Builder()
-                    .connectTimeout(10, TimeUnit.SECONDS)
-                    .readTimeout(0, TimeUnit.MILLISECONDS)
-                    .writeTimeout(10, TimeUnit.SECONDS)
-                    .pingInterval(15, TimeUnit.SECONDS)
-                    .retryOnConnectionFailure(true)
-                    .build();
+            OkHttpClient hc = ensureHttpClient();
 
             IO.Options opts = new IO.Options();
             opts.transports = new String[]{"websocket"};
             opts.reconnection = true;
             opts.reconnectionAttempts = Integer.MAX_VALUE;
-            opts.reconnectionDelay = 1000;
-            opts.reconnectionDelayMax = 6000;
-            opts.randomizationFactor = 0.25;
-            opts.timeout = 10000;
-            opts.callFactory = httpClient;
-            opts.webSocketFactory = httpClient;
+            opts.reconnectionDelay = 400;
+            opts.reconnectionDelayMax = 4000;
+            opts.randomizationFactor = 0.2;
+            opts.timeout = 6000;
+            opts.callFactory = hc;
+            opts.webSocketFactory = hc;
             opts.auth = buildAuthMap();
 
-            socket = IO.socket(serverUrl, opts);
-            registerHandlers(socket);
-            socket.connect();
+            Socket s = IO.socket(serverUrl, opts);
+            socket = s;
+            registerHandlers(s);
+            s.connect();
         } catch (URISyntaxException e) {
             Log.e(TAG, "Invalid server URL: " + serverUrl, e);
+            connected = false;
             listener.onConnected(false);
         }
     }
@@ -190,19 +289,25 @@ public final class SocketStreamClient {
 
     private void registerHandlers(Socket s) {
         s.on(Socket.EVENT_CONNECT, args -> {
+            if (s != socket || closed) return;
             Log.i(TAG, "Socket connected");
+            connected = true;
             listener.onConnected(true);
             emitStreamStart();
         });
 
         s.on(Socket.EVENT_DISCONNECT, args -> {
+            if (s != socket) return;
             Log.w(TAG, "Socket disconnected");
+            connected = false;
             listener.onConnected(false);
         });
 
         s.on(Socket.EVENT_CONNECT_ERROR, args -> {
+            if (s != socket || closed) return;
             String msg = args.length > 0 && args[0] != null ? args[0].toString() : "connect_error";
             Log.w(TAG, "Socket connect_error: " + msg);
+            connected = false;
             listener.onConnected(false);
             if (msg.contains("DEVICE_BLOCKED")) {
                 closed = true;
@@ -216,17 +321,19 @@ public final class SocketStreamClient {
         });
 
         s.on("device:blocked", args -> {
+            if (s != socket) return;
             String msg = "This device has been blocked from your account.";
             if (args.length > 0 && args[0] instanceof JSONObject) {
                 msg = ((JSONObject) args[0]).optString("message", msg);
             }
             closed = true;
             publishing = false;
+            connected = false;
             listener.onDeviceBlocked(msg);
         });
 
         s.on("stream:state", args -> {
-            if (args.length == 0 || !(args[0] instanceof JSONObject)) return;
+            if (s != socket || args.length == 0 || !(args[0] instanceof JSONObject)) return;
             JSONObject obj = (JSONObject) args[0];
             boolean anyStreaming = obj.optBoolean("streaming", false);
             JSONObject pub = obj.optJSONObject("publisher");
@@ -282,7 +389,7 @@ public final class SocketStreamClient {
         });
 
         s.on("pong:rtt", args -> {
-            if (args.length == 0 || !(args[0] instanceof JSONObject)) return;
+            if (s != socket || args.length == 0 || !(args[0] instanceof JSONObject)) return;
             JSONObject obj = (JSONObject) args[0];
             long sent = obj.optLong("clientTimeMs", 0);
             if (sent > 0) {
@@ -292,6 +399,7 @@ public final class SocketStreamClient {
         });
 
         s.on("publisher:takeover", args -> {
+            if (s != socket) return;
             String by = "another phone";
             if (args.length > 0 && args[0] instanceof JSONObject) {
                 by = ((JSONObject) args[0]).optString("newDeviceName", by);
@@ -302,8 +410,8 @@ public final class SocketStreamClient {
     }
 
     private void startPingLoop() {
-        pingExecutor = Executors.newSingleThreadScheduledExecutor();
-        pingExecutor.scheduleAtFixedRate(() -> {
+        ensureExecutor();
+        executor.scheduleAtFixedRate(() -> {
             Socket s = this.socket;
             if (s != null && s.connected() && !closed) {
                 try {
@@ -326,11 +434,8 @@ public final class SocketStreamClient {
                 listener.onTokensRefreshed(accessToken, refreshToken);
                 synchronized (this) {
                     if (!closed) {
-                        if (socket != null) {
-                            socket.off();
-                            socket.disconnect();
-                            socket.close();
-                        }
+                        teardownSocketOnly();
+                        evictPoolQuietly();
                         buildAndConnect();
                     }
                 }

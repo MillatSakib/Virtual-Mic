@@ -130,6 +130,9 @@ class AuthClient:
     def unblock_device(self, cfg: AppConfig, device_id: str) -> dict:
         return self._authed_post(cfg, "/api/devices/unblock", {"deviceId": device_id})
 
+    def remove_device(self, cfg: AppConfig, device_id: str) -> dict:
+        return self._authed_post(cfg, "/api/devices/remove", {"deviceId": device_id})
+
     def logout(self, cfg: AppConfig) -> None:
         if not cfg.refresh_token:
             return

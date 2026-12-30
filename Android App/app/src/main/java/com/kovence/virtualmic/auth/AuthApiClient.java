@@ -164,8 +164,52 @@ public final class AuthApiClient {
 
     public JSONObject setDeviceBlocked(String serverUrl, String accessToken, String deviceId, boolean block)
             throws AuthException {
+        return authedPostDeviceAction(serverUrl, accessToken, block ? "/api/devices/block" : "/api/devices/unblock", deviceId);
+    }
+
+    public JSONObject removeDevice(String serverUrl, String accessToken, String deviceId)
+            throws AuthException {
+        return authedPostDeviceAction(serverUrl, accessToken, "/api/devices/remove", deviceId);
+    }
+
+    public JSONObject setDeviceMicAccess(String serverUrl, String accessToken, String deviceId, boolean allowed)
+            throws AuthException {
         String base = normalizeServerUrl(serverUrl);
-        String path = block ? "/api/devices/block" : "/api/devices/unblock";
+        try {
+            JSONObject body = new JSONObject();
+            body.put("deviceId", deviceId);
+            body.put("allowed", allowed);
+            Request request = new Request.Builder()
+                    .url(base + "/api/devices/mic-access")
+                    .header("Authorization", "Bearer " + accessToken)
+                    .post(RequestBody.create(body.toString(), JSON_MEDIA))
+                    .build();
+
+            try (Response resp = client.newCall(request).execute()) {
+                String raw = resp.body() != null ? resp.body().string() : "{}";
+                JSONObject json;
+                try {
+                    json = new JSONObject(raw);
+                } catch (Exception e) {
+                    json = new JSONObject();
+                }
+                if (!resp.isSuccessful()) {
+                    String msg = json.optString("message", "Server returned HTTP " + resp.code());
+                    String code = json.optString("error", "HTTP_ERROR");
+                    throw new AuthException(msg, code, resp.code());
+                }
+                return json;
+            }
+        } catch (AuthException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new AuthException("Cannot reach server: " + e.getMessage(), "NETWORK_ERROR", 0);
+        }
+    }
+
+    private JSONObject authedPostDeviceAction(String serverUrl, String accessToken, String path, String deviceId)
+            throws AuthException {
+        String base = normalizeServerUrl(serverUrl);
         try {
             JSONObject body = new JSONObject();
             body.put("deviceId", deviceId);

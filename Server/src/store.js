@@ -45,6 +45,9 @@ class JsonStore {
     }
     for (const d of this.data.devices) {
       if (typeof d.blocked !== 'boolean') d.blocked = false;
+      if (typeof d.hidden !== 'boolean') d.hidden = false;
+      if (typeof d.hiddenAt === 'undefined') d.hiddenAt = null;
+      if (typeof d.micAllowed !== 'boolean') d.micAllowed = true;
       this._devicesByKey.set(this._deviceKey(d.userId, d.deviceId), d);
       let list = this._devicesByUser.get(d.userId);
       if (!list) {
@@ -141,6 +144,11 @@ class JsonStore {
         existing.role = role;
         dirty = true;
       }
+      if (existing.hidden) {
+        existing.hidden = false;
+        existing.hiddenAt = null;
+        dirty = true;
+      }
       existing.lastSeenAt = now;
       // Avoid pointless disk writes on frequent reconnect blips (< 60s)
       const lastFlush = this._lastSeenFlushAt.get(key) || 0;
@@ -157,6 +165,9 @@ class JsonStore {
         role: role || (platform === 'android' || platform === 'ios' ? 'mobile' : 'desktop'),
         blocked: false,
         blockedAt: null,
+        hidden: false,
+        hiddenAt: null,
+        micAllowed: true,
         lastSeenAt: now,
       };
       this.data.devices.push(dev);
@@ -199,6 +210,53 @@ class JsonStore {
       role: dev.role || (dev.platform === 'android' || dev.platform === 'ios' ? 'mobile' : 'desktop'),
       blocked: dev.blocked,
       blockedAt: dev.blockedAt,
+      hidden: Boolean(dev.hidden),
+      hiddenAt: dev.hiddenAt || null,
+      micAllowed: dev.micAllowed !== false,
+      lastSeenAt: dev.lastSeenAt,
+    };
+  }
+
+  isDeviceMicAllowed(userId, deviceId) {
+    const dev = this._devicesByKey.get(this._deviceKey(userId, deviceId));
+    return !dev || dev.micAllowed !== false;
+  }
+
+  setDeviceMicAllowed(userId, deviceId, allowed) {
+    const dev = this._devicesByKey.get(this._deviceKey(userId, deviceId));
+    if (!dev) return null;
+    dev.micAllowed = Boolean(allowed);
+    this._save();
+    return {
+      deviceId: dev.deviceId,
+      deviceName: dev.deviceName,
+      platform: dev.platform,
+      role: dev.role || (dev.platform === 'android' || dev.platform === 'ios' ? 'mobile' : 'desktop'),
+      blocked: Boolean(dev.blocked),
+      blockedAt: dev.blockedAt || null,
+      hidden: Boolean(dev.hidden),
+      hiddenAt: dev.hiddenAt || null,
+      micAllowed: dev.micAllowed,
+      lastSeenAt: dev.lastSeenAt,
+    };
+  }
+
+  setDeviceHidden(userId, deviceId, hidden) {
+    const dev = this._devicesByKey.get(this._deviceKey(userId, deviceId));
+    if (!dev) return null;
+    dev.hidden = Boolean(hidden);
+    dev.hiddenAt = dev.hidden ? Date.now() : null;
+    this._save();
+    return {
+      deviceId: dev.deviceId,
+      deviceName: dev.deviceName,
+      platform: dev.platform,
+      role: dev.role || (dev.platform === 'android' || dev.platform === 'ios' ? 'mobile' : 'desktop'),
+      blocked: Boolean(dev.blocked),
+      blockedAt: dev.blockedAt || null,
+      hidden: dev.hidden,
+      hiddenAt: dev.hiddenAt,
+      micAllowed: dev.micAllowed !== false,
       lastSeenAt: dev.lastSeenAt,
     };
   }
@@ -215,6 +273,9 @@ class JsonStore {
         role: d.role || (d.platform === 'android' || d.platform === 'ios' ? 'mobile' : 'desktop'),
         blocked: Boolean(d.blocked),
         blockedAt: d.blockedAt || null,
+        hidden: Boolean(d.hidden),
+        hiddenAt: d.hiddenAt || null,
+        micAllowed: d.micAllowed !== false,
         lastSeenAt: d.lastSeenAt,
       }));
   }

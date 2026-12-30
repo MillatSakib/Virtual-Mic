@@ -273,6 +273,49 @@ test('Auth, multi-PC fan-out, account isolation, and publisher takeover', async 
     const stopEv = await pc1StopP;
     assert.equal(stopEv.reason, 'user');
 
+    // 5b. Per-PC mic listening permission toggle (PC stays logged in/connected, receives 0 audio when OFF)
+    const micOffEvP = waitForEvent(pc2, 'mic:access');
+    const denyMic = await apiJson(
+      baseUrl,
+      '/api/devices/mic-access',
+      { deviceId: 'pc-a2', allowed: false },
+      regA.data.accessToken,
+    );
+    assert.equal(denyMic.status, 200);
+    assert.equal(denyMic.data.device.micAllowed, false);
+    const micOffEv = await micOffEvP;
+    assert.equal(micOffEv.allowed, false);
+    assert.equal(pc2.connected, true, 'Disabling mic access must NOT disconnect or log out the PC');
+
+    const beforeDenyPc1 = pc1Frames.length;
+    const beforeDenyPc2 = pc2Frames.length;
+    phone1.emit('stream:start', { codec: 1, sampleRate: 16000, channels: 1 });
+    for (let i = 0; i < 10; i += 1) {
+      phone1.emit('audio:frame', encodeAudioFrame({ seq: 2000 + i, payload: Buffer.alloc(640) }));
+    }
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(pc1Frames.length, beforeDenyPc1 + 10);
+    assert.equal(pc2Frames.length, beforeDenyPc2, 'Disallowed PC must receive zero audio frames');
+
+    const micOnEvP = waitForEvent(pc2, 'mic:access');
+    const allowMic = await apiJson(
+      baseUrl,
+      '/api/devices/mic-access',
+      { deviceId: 'pc-a2', allowed: true },
+      regA.data.accessToken,
+    );
+    assert.equal(allowMic.status, 200);
+    assert.equal(allowMic.data.device.micAllowed, true);
+    assert.equal((await micOnEvP).allowed, true);
+
+    for (let i = 0; i < 5; i += 1) {
+      phone1.emit('audio:frame', encodeAudioFrame({ seq: 2100 + i, payload: Buffer.alloc(640) }));
+    }
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(pc2Frames.length, beforeDenyPc2 + 5, 'Re-allowed PC must immediately receive audio again');
+    phone1.emit('stream:stop', { reason: 'user' });
+    await new Promise((r) => setTimeout(r, 80));
+
     // 6. Block & unblock device test (cannot block self, blocking kicks live socket & blocks login/ws, unblock restores access)
     const selfBlock = await apiJson(baseUrl, '/api/devices/block', { deviceId: 'pc-a1' }, pc1Login.data.accessToken);
     assert.equal(selfBlock.status, 400);
@@ -308,6 +351,72 @@ test('Auth, multi-PC fan-out, account isolation, and publisher takeover', async 
       platform: 'android',
     });
     assert.equal(unblockedLogin.status, 200);
+
+    // 6b. Seamless network-switch replacement: connecting a new socket with the same deviceId evicts stale socket
+    const pc1Replacement = await connectSocket(baseUrl, {
+      token: pc1Login.data.accessToken,
+      role: 'desktop',
+      deviceId: 'pc-a1',
+      deviceName: 'Ubuntu Laptop',
+      platform: 'linux',
+    });
+    sockets.push(pc1Replacement);
+    await new Promise((r) => setTimeout(r, 80));
+    const listAfterReplace = await apiJson(baseUrl, '/api/devices', null, pc1Login.data.accessToken);
+    assert.equal(listAfterReplace.data.desktopCount, 2, 'Duplicate stale socket for same deviceId must be evicted');
+    assert.equal(pc1.connected, false, 'Old socket must be disconnected when replaced');
+
+    // 7. Soft remove from device list (hides while offline, reappears automatically when back online)
+    const selfRemove = await apiJson(baseUrl, '/api/devices/remove', { deviceId: 'pc-a1' }, pc1Login.data.accessToken);
+    assert.equal(selfRemove.status, 400);
+    assert.equal(selfRemove.data.error, 'CANNOT_REMOVE_SELF');
+
+    const onlineRemove = await apiJson(baseUrl, '/api/devices/remove', { deviceId: 'phone-a1' }, pc1Login.data.accessToken);
+    assert.equal(onlineRemove.status, 409);
+    assert.equal(onlineRemove.data.error, 'DEVICE_ONLINE');
+
+    // phone-a2 is offline right now; remove it from list
+    const removeRes = await apiJson(baseUrl, '/api/devices/remove', { deviceId: 'phone-a2' }, pc1Login.data.accessToken);
+    assert.equal(removeRes.status, 200);
+    assert.equal(removeRes.data.device.hidden, true);
+    assert.equal(removeRes.data.allDevices.some((d) => d.deviceId === 'phone-a2'), false);
+    assert.equal(removeRes.data.devices.some((d) => d.deviceId === 'phone-a2'), false);
+
+    // Verify /api/devices also omits hidden offline device
+    const listAfterRemove = await apiJson(baseUrl, '/api/devices', null, pc1Login.data.accessToken);
+    assert.equal(listAfterRemove.status, 200);
+    assert.equal(listAfterRemove.data.allDevices.some((d) => d.deviceId === 'phone-a2'), false);
+
+    // Reconnect phone-a2 using its existing valid token (proves tokens were NOT revoked or blocked)
+    const phone2Back = await connectSocket(baseUrl, {
+      token: unblockedLogin.data.accessToken,
+      role: 'mobile',
+      deviceId: 'phone-a2',
+      deviceName: 'Alice Phone 2',
+      platform: 'android',
+    });
+    sockets.push(phone2Back);
+
+    const listAfterOnline = await apiJson(baseUrl, '/api/devices', null, pc1Login.data.accessToken);
+    const reappeared = listAfterOnline.data.allDevices.find((d) => d.deviceId === 'phone-a2');
+    assert.ok(reappeared, 'Removed device must reappear automatically when it comes online again');
+    assert.equal(reappeared.online, true);
+
+    // Removing a blocked offline device hides it while preserving blocked=true
+    const reblock = await apiJson(baseUrl, '/api/devices/block', { deviceId: 'phone-a2' }, pc1Login.data.accessToken);
+    assert.equal(reblock.status, 200);
+    const removeBlocked = await apiJson(baseUrl, '/api/devices/remove', { deviceId: 'phone-a2' }, pc1Login.data.accessToken);
+    assert.equal(removeBlocked.status, 200);
+    assert.equal(removeBlocked.data.device.blocked, true);
+    assert.equal(removeBlocked.data.device.hidden, true);
+    assert.equal(removeBlocked.data.allDevices.some((d) => d.deviceId === 'phone-a2'), false);
+    const blockedStill = await apiJson(baseUrl, '/api/auth/login', {
+      email: 'alice@example.com',
+      password: 'password123',
+      deviceId: 'phone-a2',
+    });
+    assert.equal(blockedStill.status, 403);
+    assert.equal(blockedStill.data.error, 'DEVICE_BLOCKED');
   } finally {
     for (const s of sockets) s.close();
     await server.close();

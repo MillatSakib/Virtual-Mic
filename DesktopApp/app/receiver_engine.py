@@ -20,6 +20,7 @@ from .socket_client import DesktopSocketClient
 class ReceiverSnapshot:
     connected: bool = False
     streaming: bool = False
+    mic_allowed: bool = True
     publisher_name: str = ""
     publisher_platform: str = ""
     publisher_device_id: str = ""
@@ -64,6 +65,7 @@ class ReceiverEngine:
         self._sample_rate = 16000
         self._connected = False
         self._streaming = False
+        self._mic_allowed = True
         self._publisher_name = ""
         self._publisher_platform = ""
         self._publisher_device_id = ""
@@ -128,6 +130,7 @@ class ReceiverEngine:
             on_rtt_ms=self._on_rtt_ms,
             on_auth_lost=self.on_auth_lost,
             on_log=self.on_log,
+            on_mic_access=self._on_mic_access,
         )
         self._socket.start()
 
@@ -200,6 +203,17 @@ class ReceiverEngine:
             self.jitter.reset()
         self._emit_snapshot()
 
+    def _on_mic_access(self, allowed: bool) -> None:
+        self._mic_allowed = bool(allowed)
+        if not self._mic_allowed:
+            self.jitter.reset()
+            self._vu_level = 0.0
+            self._vu_window_peak = 0.0
+            self.on_log("Mic listening paused by mobile app")
+        else:
+            self.on_log("Mic listening enabled by mobile app")
+        self._emit_snapshot()
+
     def _on_stream_state(self, state: dict) -> None:
         desktops = state.get("desktops")
         mobiles = state.get("mobiles")
@@ -208,6 +222,14 @@ class ReceiverEngine:
         self._mobiles = list(mobiles) if isinstance(mobiles, list) else []
         if isinstance(all_devs, list):
             self._all_devices = list(all_devs)
+            for d in all_devs:
+                if str(d.get("deviceId", "")) == self.cfg.device_id:
+                    self._mic_allowed = bool(d.get("micAllowed", True))
+                    if not self._mic_allowed:
+                        self.jitter.reset()
+                        self._vu_level = 0.0
+                        self._vu_window_peak = 0.0
+                    break
         self._desktop_count = int(state.get("desktopCount", len(self._desktops)))
         self._mobile_count = int(state.get("mobileCount", len(self._mobiles)))
         pub = state.get("publisher")
@@ -338,6 +360,7 @@ class ReceiverEngine:
         snap = ReceiverSnapshot(
             connected=self._connected,
             streaming=self._streaming,
+            mic_allowed=self._mic_allowed,
             publisher_name=self._publisher_name,
             publisher_platform=self._publisher_platform,
             publisher_device_id=self._publisher_device_id,

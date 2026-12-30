@@ -46,7 +46,7 @@ function createRateLimiter(windowMs, maxRequests) {
   };
 }
 
-function createAuthRouter({ db, config, getOnlineDevicesForUser, kickBlockedDevice, broadcastUserState }) {
+function createAuthRouter({ db, config, getOnlineDevicesForUser, kickBlockedDevice, setDesktopMicAccess, broadcastUserState }) {
   const router = express.Router();
   const rateLimit = createRateLimiter(config.authRateLimitWindowMs, config.authRateLimitMax);
 
@@ -237,7 +237,8 @@ function createAuthRouter({ db, config, getOnlineDevicesForUser, kickBlockedDevi
     const desktops = online.filter((d) => d.role === 'desktop');
     const mobiles = online.filter((d) => d.role === 'mobile');
     const publisher = mobiles.find((d) => d.streaming) || null;
-    const allDevices = registered.map((d) => {
+    const visibleRegistered = registered.filter((d) => !d.hidden || onlineById.has(d.deviceId));
+    const allDevices = visibleRegistered.map((d) => {
       const live = onlineById.get(d.deviceId);
       return {
         deviceId: d.deviceId,
@@ -245,6 +246,7 @@ function createAuthRouter({ db, config, getOnlineDevicesForUser, kickBlockedDevi
         platform: live ? live.platform : d.platform,
         role: live ? live.role : d.role,
         blocked: Boolean(d.blocked),
+        micAllowed: d.micAllowed !== false,
         online: Boolean(live),
         streaming: Boolean(live && live.streaming),
         lastSeenAt: d.lastSeenAt,
@@ -252,6 +254,7 @@ function createAuthRouter({ db, config, getOnlineDevicesForUser, kickBlockedDevi
     });
 
     return {
+      devices: visibleRegistered,
       onlineDevices: online,
       allDevices,
       desktops,
@@ -264,13 +267,11 @@ function createAuthRouter({ db, config, getOnlineDevicesForUser, kickBlockedDevi
   }
 
   router.get('/me', requireAuth, (req, res) => {
-    const devices = db.listDevices(req.user.id);
-    return res.json({ user: req.user, devices, ...buildPresenceSummary(req.user.id) });
+    return res.json({ user: req.user, ...buildPresenceSummary(req.user.id) });
   });
 
   router.get('/devices', requireAuth, (req, res) => {
-    const devices = db.listDevices(req.user.id);
-    return res.json({ devices, ...buildPresenceSummary(req.user.id) });
+    return res.json(buildPresenceSummary(req.user.id));
   });
 
   router.post('/devices/block', requireAuth, (req, res) => {
@@ -303,6 +304,53 @@ function createAuthRouter({ db, config, getOnlineDevicesForUser, kickBlockedDevi
       return res.status(400).json({ error: 'INVALID_DEVICE', message: 'deviceId is required.' });
     }
     const updated = db.setDeviceBlocked(req.user.id, targetDeviceId, false);
+    if (!updated) {
+      return res.status(404).json({ error: 'DEVICE_NOT_FOUND', message: 'Device not found.' });
+    }
+    if (broadcastUserState) {
+      broadcastUserState(req.user.id);
+    }
+    return res.json({ ok: true, device: updated, ...buildPresenceSummary(req.user.id) });
+  });
+
+  router.post('/devices/mic-access', requireAuth, (req, res) => {
+    const targetDeviceId = sanitizeString(req.body?.deviceId, 128);
+    if (!targetDeviceId) {
+      return res.status(400).json({ error: 'INVALID_DEVICE', message: 'deviceId is required.' });
+    }
+    const allowed = Boolean(req.body?.allowed);
+    const updated = db.setDeviceMicAllowed(req.user.id, targetDeviceId, allowed);
+    if (!updated) {
+      return res.status(404).json({ error: 'DEVICE_NOT_FOUND', message: 'Device not found.' });
+    }
+    if (setDesktopMicAccess) {
+      setDesktopMicAccess(req.user.id, targetDeviceId, allowed);
+    }
+    if (broadcastUserState) {
+      broadcastUserState(req.user.id);
+    }
+    return res.json({ ok: true, device: updated, ...buildPresenceSummary(req.user.id) });
+  });
+
+  router.post('/devices/remove', requireAuth, (req, res) => {
+    const targetDeviceId = sanitizeString(req.body?.deviceId, 128);
+    if (!targetDeviceId) {
+      return res.status(400).json({ error: 'INVALID_DEVICE', message: 'deviceId is required.' });
+    }
+    if (req.tokenPayload?.deviceId && targetDeviceId === req.tokenPayload.deviceId) {
+      return res.status(400).json({
+        error: 'CANNOT_REMOVE_SELF',
+        message: 'You cannot remove the device you are currently using.',
+      });
+    }
+    const online = getOnlineDevicesForUser ? getOnlineDevicesForUser(req.user.id) : [];
+    if (online.some((d) => d.deviceId === targetDeviceId)) {
+      return res.status(409).json({
+        error: 'DEVICE_ONLINE',
+        message: 'This device is currently online. Only offline devices can be removed from the list.',
+      });
+    }
+    const updated = db.setDeviceHidden(req.user.id, targetDeviceId, true);
     if (!updated) {
       return res.status(404).json({ error: 'DEVICE_NOT_FOUND', message: 'Device not found.' });
     }

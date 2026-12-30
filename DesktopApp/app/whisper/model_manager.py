@@ -224,15 +224,16 @@ def delete_model(model_id: str) -> bool:
 
     # Also remove unreferenced blob targets belonging to this repo's snapshots
     snap = get_downloaded_snapshot_path(model_id)
+    cache_root = hf_cache_dir().resolve()
     blob_targets: list[Path] = []
     if snap:
         for item in snap.iterdir():
             try:
                 if item.is_symlink():
                     real = item.resolve(strict=True)
-                    if real.exists() and str(hf_cache_dir()) in str(real):
+                    if real.exists() and real.is_relative_to(cache_root):
                         blob_targets.append(real)
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     shutil.rmtree(repo_dir, ignore_errors=True)
