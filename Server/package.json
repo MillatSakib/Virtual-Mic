@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test src/tests/fanout.test.js"
+    "test": "node --test src/tests/fanout.test.js src/tests/security.test.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

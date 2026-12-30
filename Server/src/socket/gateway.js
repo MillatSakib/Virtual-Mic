@@ -3,11 +3,27 @@ const { validateAudioFrame, CODEC_PCM_S16LE_MONO } = require('./protocol');
 
 const ALLOWED_ROLES = new Set(['mobile', 'desktop']);
 const ALLOWED_SAMPLE_RATES = new Set([16000, 24000, 48000]);
+const ALLOWED_PLATFORMS = new Set(['android', 'ios', 'linux', 'windows', 'macos', 'unknown']);
+const DEVICE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 function sanitizeMeta(value, fallback, maxLen = 80) {
   if (typeof value !== 'string') return fallback;
-  const trimmed = value.trim().slice(0, maxLen);
-  return trimmed || fallback;
+  const cleaned = value.replace(/[\x00-\x1F\x7F]/g, '').trim().slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+function sanitizePlatform(value, fallback) {
+  const low = sanitizeMeta(value, fallback, 32).toLowerCase();
+  return ALLOWED_PLATFORMS.has(low) ? low : fallback;
+}
+
+function getClientIp(socket) {
+  const fwd = socket.handshake.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    const hops = fwd.split(',').map((s) => s.trim()).filter(Boolean);
+    if (hops.length > 0) return hops[hops.length - 1];
+  }
+  return socket.handshake.address || 'unknown';
 }
 
 function getSocketBufferedAmount(socket) {
@@ -22,9 +38,57 @@ function getSocketBufferedAmount(socket) {
   return 0;
 }
 
+function makeFixedWindowCounter(windowMs, maxCount) {
+  let windowStart = Date.now();
+  let count = 0;
+  return () => {
+    const now = Date.now();
+    if (now - windowStart >= windowMs) {
+      windowStart = now;
+      count = 0;
+    }
+    count += 1;
+    return count <= maxCount;
+  };
+}
+
 function attachSocketGateway({ io, db, config }) {
+  const maxTotalSockets = config.maxTotalSockets || 100;
+  const maxSocketsPerUser = config.maxSocketsPerUser || 10;
+  const maxHandshakesPerIp = config.maxWsHandshakesPerIpPerMin || 30;
+  const maxAudioFramesPerSec = config.maxAudioFramesPerSec || 120;
+  const maxControlEventsPerSec = config.maxControlEventsPerSec || 20;
+  const maxRateKeys = config.maxRateLimitKeys || 5000;
+
   // userId -> { activePublisherSocketId, streamConfig, devices: Map<socketId, Meta>, desktopSocketIds: Set<socketId> }
   const userRooms = new Map();
+  let totalConnectedSockets = 0;
+
+  // Bounded per-IP handshake rate limiter (stops unauthenticated WS flood DoS)
+  const handshakeBuckets = new Map();
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [ip, entry] of handshakeBuckets) {
+      if (entry.resetAt <= now) handshakeBuckets.delete(ip);
+    }
+  }, 60_000);
+  cleanupTimer.unref();
+
+  function allowHandshakeIp(ip) {
+    const key = String(ip).slice(0, 128);
+    const now = Date.now();
+    let entry = handshakeBuckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      if (!entry && handshakeBuckets.size >= maxRateKeys) {
+        const oldestKey = handshakeBuckets.keys().next().value;
+        if (oldestKey !== undefined) handshakeBuckets.delete(oldestKey);
+      }
+      entry = { count: 0, resetAt: now + 60_000 };
+      handshakeBuckets.set(key, entry);
+    }
+    entry.count += 1;
+    return entry.count <= maxHandshakesPerIp;
+  }
 
   function getOrCreateRoomState(userId) {
     let state = userRooms.get(userId);
@@ -171,7 +235,9 @@ function attachSocketGateway({ io, db, config }) {
 
     for (const socketId of toDisconnect) {
       const sock = io.sockets.sockets.get(socketId);
-      state.devices.delete(socketId);
+      if (state.devices.delete(socketId)) {
+        totalConnectedSockets = Math.max(0, totalConnectedSockets - 1);
+      }
       state.desktopSocketIds.delete(socketId);
       if (state.activePublisherSocketId === socketId) {
         state.activePublisherSocketId = null;
@@ -227,10 +293,25 @@ function attachSocketGateway({ io, db, config }) {
     };
   }
 
-  // Authenticate every socket strictly from the verified JWT handshake + block check
+  // Strict handshake gate: IP rate limit, global cap, JWT verification, pinned deviceId, block check
   io.use((socket, next) => {
-    const auth = socket.handshake.auth || {};
-    const token = auth.token || (socket.handshake.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    const ip = getClientIp(socket);
+    if (!allowHandshakeIp(ip)) {
+      const err = new Error('RATE_LIMITED');
+      err.data = { code: 'RATE_LIMITED', message: 'Too many connection attempts. Please wait.' };
+      return next(err);
+    }
+    if (totalConnectedSockets >= maxTotalSockets) {
+      const err = new Error('SERVER_BUSY');
+      err.data = { code: 'SERVER_BUSY', message: 'Server connection limit reached.' };
+      return next(err);
+    }
+
+    const auth = socket.handshake.auth && typeof socket.handshake.auth === 'object' ? socket.handshake.auth : {};
+    const hdrAuth = typeof socket.handshake.headers.authorization === 'string' ? socket.handshake.headers.authorization : '';
+    const token = typeof auth.token === 'string' && auth.token
+      ? auth.token
+      : hdrAuth.replace(/^Bearer\s+/i, '').trim();
     const role = sanitizeMeta(auth.role, '', 16).toLowerCase();
 
     if (!ALLOWED_ROLES.has(role)) {
@@ -248,11 +329,39 @@ function attachSocketGateway({ io, db, config }) {
         return next(err);
       }
 
-      const deviceId = sanitizeMeta(auth.deviceId, socket.id, 128);
+      // Strictly pin deviceId to the signed JWT claim so a blocked device cannot spoof auth.deviceId!
+      const claimedDeviceId = typeof payload.deviceId === 'string' ? payload.deviceId.trim() : '';
+      const clientDeviceId = typeof auth.deviceId === 'string' ? auth.deviceId.trim() : '';
+      if (claimedDeviceId && !DEVICE_ID_RE.test(claimedDeviceId)) {
+        const err = new Error('UNAUTHORIZED');
+        err.data = { code: 'UNAUTHORIZED', message: 'Invalid token device claim.' };
+        return next(err);
+      }
+      if (claimedDeviceId && clientDeviceId && clientDeviceId !== claimedDeviceId) {
+        const err = new Error('DEVICE_MISMATCH');
+        err.data = { code: 'DEVICE_MISMATCH', message: 'Device identity mismatch with token.' };
+        return next(err);
+      }
+
+      const deviceId = claimedDeviceId || (DEVICE_ID_RE.test(clientDeviceId) ? clientDeviceId : socket.id);
       if (db.isDeviceBlocked(user.id, deviceId)) {
         const err = new Error('DEVICE_BLOCKED');
         err.data = { code: 'DEVICE_BLOCKED', message: 'This device has been blocked from your account.' };
         return next(err);
+      }
+
+      // Enforce per-user concurrent socket limit (excluding same-deviceId replacement)
+      const existingRoom = userRooms.get(user.id);
+      if (existingRoom) {
+        let otherDeviceSockets = 0;
+        for (const meta of existingRoom.devices.values()) {
+          if (meta.deviceId !== deviceId) otherDeviceSockets += 1;
+        }
+        if (otherDeviceSockets >= maxSocketsPerUser) {
+          const err = new Error('SOCKET_LIMIT_REACHED');
+          err.data = { code: 'SOCKET_LIMIT_REACHED', message: 'Too many active connections for this account.' };
+          return next(err);
+        }
       }
 
       socket.data.user = user;
@@ -263,7 +372,7 @@ function attachSocketGateway({ io, db, config }) {
         role === 'mobile' ? 'Mobile Device' : 'Desktop PC',
         80,
       );
-      socket.data.platform = sanitizeMeta(auth.platform, role === 'mobile' ? 'android' : 'linux', 32).toLowerCase();
+      socket.data.platform = sanitizePlatform(auth.platform, role === 'mobile' ? 'android' : 'linux');
       return next();
     } catch (err) {
       const authErr = new Error(err.code || 'UNAUTHORIZED');
@@ -289,7 +398,6 @@ function attachSocketGateway({ io, db, config }) {
     socket.join(room);
 
     // Replace any stale/half-open socket from the exact same deviceId immediately
-    // (prevents ghost duplicates during Wi-Fi <-> Mobile Data or VPN switches).
     const staleSocketIds = [];
     for (const [existingSocketId, meta] of state.devices) {
       if (existingSocketId !== socket.id && meta.deviceId === deviceId) {
@@ -297,7 +405,9 @@ function attachSocketGateway({ io, db, config }) {
       }
     }
     for (const staleId of staleSocketIds) {
-      state.devices.delete(staleId);
+      if (state.devices.delete(staleId)) {
+        totalConnectedSockets = Math.max(0, totalConnectedSockets - 1);
+      }
       state.desktopSocketIds.delete(staleId);
       if (state.activePublisherSocketId === staleId) {
         state.activePublisherSocketId = null;
@@ -319,11 +429,22 @@ function attachSocketGateway({ io, db, config }) {
       connectedAt: Date.now(),
       droppedFrames: 0,
     });
+    totalConnectedSockets += 1;
     if (role === 'desktop') {
       state.desktopSocketIds.add(socket.id);
     }
 
-    db.upsertDevice({ userId: user.id, deviceId, deviceName, platform, role });
+    try {
+      db.upsertDevice({ userId: user.id, deviceId, deviceName, platform, role });
+    } catch (err) {
+      state.devices.delete(socket.id);
+      state.desktopSocketIds.delete(socket.id);
+      totalConnectedSockets = Math.max(0, totalConnectedSockets - 1);
+      socket.emit('stream:error', { code: err.code || 'DEVICE_ERROR', message: err.message });
+      socket.disconnect(true);
+      return;
+    }
+
     if (role === 'desktop') {
       socket.emit('mic:access', { deviceId, allowed: micAllowed });
     }
@@ -331,23 +452,30 @@ function attachSocketGateway({ io, db, config }) {
     console.log(`[ws] + ${role} connected | user=${user.email} device="${deviceName}" (${platform}) socket=${socket.id}`);
     broadcastState(user.id);
 
+    const allowControl = makeFixedWindowCounter(1000, maxControlEventsPerSec);
+    const allowAudio = makeFixedWindowCounter(1000, maxAudioFramesPerSec);
+
     socket.on('ping:rtt', (payload) => {
+      if (!allowControl()) return;
+      const clientTimeMs = payload && typeof payload.clientTimeMs === 'number' ? payload.clientTimeMs : Date.now();
       socket.emit('pong:rtt', {
-        clientTimeMs: payload?.clientTimeMs ?? Date.now(),
+        clientTimeMs,
         serverTimeMs: Date.now(),
       });
     });
 
     socket.on('stream:start', (payload = {}) => {
+      if (!allowControl()) return;
       if (role !== 'mobile') {
         socket.emit('stream:error', { code: 'FORBIDDEN', message: 'Only mobile devices can publish audio.' });
         return;
       }
 
-      const sampleRate = ALLOWED_SAMPLE_RATES.has(payload.sampleRate) ? payload.sampleRate : 16000;
-      const codec = payload.codec === 2 ? 2 : CODEC_PCM_S16LE_MONO;
+      const safePayload = payload && typeof payload === 'object' ? payload : {};
+      const sampleRate = ALLOWED_SAMPLE_RATES.has(safePayload.sampleRate) ? safePayload.sampleRate : 16000;
+      const codec = safePayload.codec === 2 ? 2 : CODEC_PCM_S16LE_MONO;
       const channels = 1;
-      const voiceProcessed = Boolean(payload.voiceProcessed);
+      const voiceProcessed = Boolean(safePayload.voiceProcessed);
 
       const prevId = state.activePublisherSocketId;
       if (prevId && prevId !== socket.id) {
@@ -378,10 +506,12 @@ function attachSocketGateway({ io, db, config }) {
     });
 
     socket.on('stream:stop', (payload = {}) => {
+      if (!allowControl()) return;
       if (role !== 'mobile') return;
       if (state.activePublisherSocketId !== socket.id) return;
 
-      const reason = sanitizeMeta(payload.reason, 'user', 32);
+      const safePayload = payload && typeof payload === 'object' ? payload : {};
+      const reason = sanitizeMeta(safePayload.reason, 'user', 32);
       state.activePublisherSocketId = null;
       state.streamConfig = null;
 
@@ -396,6 +526,7 @@ function attachSocketGateway({ io, db, config }) {
     socket.on('audio:frame', (raw) => {
       if (role !== 'mobile') return;
       if (state.activePublisherSocketId !== socket.id) return;
+      if (!allowAudio()) return;
 
       const parsed = validateAudioFrame(raw);
       if (!parsed.ok) return;
@@ -406,8 +537,8 @@ function attachSocketGateway({ io, db, config }) {
     socket.on('disconnect', (reason) => {
       const roomState = userRooms.get(user.id);
       if (!roomState) return;
-      // Ignore already-evicted sockets (replaced on network switch or kicked when blocked)
       if (!roomState.devices.delete(socket.id)) return;
+      totalConnectedSockets = Math.max(0, totalConnectedSockets - 1);
 
       console.log(`[ws] - ${role} disconnected | user=${user.email} device="${deviceName}" reason=${reason}`);
       roomState.desktopSocketIds.delete(socket.id);
