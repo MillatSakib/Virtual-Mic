@@ -12,12 +12,27 @@ from __future__ import annotations
 
 from pathlib import Path
 import platform
+import sys
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QAction, QMenu, QSystemTrayIcon
 
-LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "logo.png"
+
+def _resolve_logo_path() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand = Path(meipass) / "app" / "assets" / "logo.png"
+            if cand.exists():
+                return cand
+        exe_cand = Path(sys.executable).resolve().parent / "app" / "assets" / "logo.png"
+        if exe_cand.exists():
+            return exe_cand
+    return Path(__file__).resolve().parent.parent / "assets" / "logo.png"
+
+
+LOGO_PATH = _resolve_logo_path()
 TRAY_ICON_DIR = Path.home() / ".local" / "share" / "virtualmic" / "tray-icons"
 
 _BASE_LOGO_PIXMAP: QPixmap | None = None

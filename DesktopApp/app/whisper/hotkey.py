@@ -23,6 +23,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 from typing import Callable
 
@@ -85,7 +86,21 @@ def ipc_socket_path() -> str:
     return str(Path(runtime_dir) / "virtualmic-dictate.sock")
 
 
+def _clean_subprocess_env() -> dict[str, str]:
+    """Restore original LD_LIBRARY_PATH so system CLIs (/usr/bin/gsettings) don't load PyInstaller libs."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig is not None:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def toggle_script_path() -> str:
+    if getattr(sys, "frozen", False):
+        return f"{Path(sys.executable).resolve()} --toggle"
     return str(Path(__file__).resolve().parent.parent.parent / "scripts" / "toggle_dictation.sh")
 
 
@@ -173,6 +188,7 @@ def _read_custom_keybinding_list() -> list[str]:
         text=True,
         timeout=2.0,
         check=False,
+        env=_clean_subprocess_env(),
     )
     if res.returncode != 0:
         return []
@@ -201,15 +217,17 @@ def register_gnome_hotkey(hotkey: str, command: str | None = None) -> tuple[bool
         if BINDING_PATH not in existing:
             existing.append(BINDING_PATH)
         list_literal = "[" + ", ".join(f"'{p}'" for p in existing) + "]"
+        env = _clean_subprocess_env()
         subprocess.run(
             [GSETTINGS_BIN, "set", CUSTOM_SCHEMA, "custom-keybindings", list_literal],
             check=True,
             timeout=3.0,
+            env=env,
         )
         schema_path = f"{BINDING_SCHEMA_PREFIX}:{BINDING_PATH}"
-        subprocess.run([GSETTINGS_BIN, "set", schema_path, "name", BINDING_NAME], check=True, timeout=2.0)
-        subprocess.run([GSETTINGS_BIN, "set", schema_path, "command", cmd], check=True, timeout=2.0)
-        subprocess.run([GSETTINGS_BIN, "set", schema_path, "binding", gnome_binding], check=True, timeout=2.0)
+        subprocess.run([GSETTINGS_BIN, "set", schema_path, "name", BINDING_NAME], check=True, timeout=2.0, env=env)
+        subprocess.run([GSETTINGS_BIN, "set", schema_path, "command", cmd], check=True, timeout=2.0, env=env)
+        subprocess.run([GSETTINGS_BIN, "set", schema_path, "binding", gnome_binding], check=True, timeout=2.0, env=env)
         return True, f"Shortcut registered: {hotkey} ({gnome_binding})"
     except Exception as exc:
         return False, f"Failed to register GNOME shortcut: {exc}"
@@ -219,6 +237,7 @@ def unregister_gnome_hotkey() -> tuple[bool, str]:
     if _is_windows() or platform.system().lower() != "linux" or not GSETTINGS_BIN:
         return True, "Removed"
     try:
+        env = _clean_subprocess_env()
         existing = _read_custom_keybinding_list()
         updated = [p for p in existing if p != BINDING_PATH]
         list_literal = "@as []" if not updated else ("[" + ", ".join(f"'{p}'" for p in updated) + "]")
@@ -226,11 +245,12 @@ def unregister_gnome_hotkey() -> tuple[bool, str]:
             [GSETTINGS_BIN, "set", CUSTOM_SCHEMA, "custom-keybindings", list_literal],
             check=True,
             timeout=2.0,
+            env=env,
         )
         schema_path = f"{BINDING_SCHEMA_PREFIX}:{BINDING_PATH}"
-        subprocess.run([GSETTINGS_BIN, "reset", schema_path, "name"], check=False, timeout=2.0)
-        subprocess.run([GSETTINGS_BIN, "reset", schema_path, "command"], check=False, timeout=2.0)
-        subprocess.run([GSETTINGS_BIN, "reset", schema_path, "binding"], check=False, timeout=2.0)
+        subprocess.run([GSETTINGS_BIN, "reset", schema_path, "name"], check=False, timeout=2.0, env=env)
+        subprocess.run([GSETTINGS_BIN, "reset", schema_path, "command"], check=False, timeout=2.0, env=env)
+        subprocess.run([GSETTINGS_BIN, "reset", schema_path, "binding"], check=False, timeout=2.0, env=env)
         return True, "Global shortcut removed."
     except Exception as exc:
         return False, f"Failed to unregister shortcut: {exc}"

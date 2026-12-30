@@ -109,8 +109,11 @@ captures/
 *.hprof
 output-metadata.json
 
-# --- Docker / Archives ---
+# --- Docker / Packages / Archives ---
 *.tar
 *.tar.gz
 *.tgz
 *.zip
+*.deb
+*.exe
+DesktopApp/app/assets/logo.ico
