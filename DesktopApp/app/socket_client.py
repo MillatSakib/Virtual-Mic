@@ -210,6 +210,16 @@ class DesktopSocketClient:
             self._sio = sio
         return sio
 
+    def _wait_wake_monotonic(self, seconds: float) -> bool:
+        """Monotonic interruptible sleep immune to CLOCK_REALTIME/NTP backward jumps."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while not self._wake_event.is_set() and not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+        return self._wake_event.is_set() or self._stop_event.is_set()
+
     def _run_loop(self) -> None:
         base_url = normalize_server_url(self.cfg.server_url)
         host = urlparse(base_url).hostname or ""
@@ -228,7 +238,7 @@ class DesktopSocketClient:
             if not net_sig[0]:
                 # No active outbound interface yet — wait briefly and re-check immediately
                 self.on_connected(False)
-                self._wake_event.wait(0.6)
+                self._wait_wake_monotonic(0.6)
                 continue
 
             self._net_sig = net_sig
@@ -274,7 +284,7 @@ class DesktopSocketClient:
                             break
                         next_ping_at = now + self._PING_INTERVAL_SEC
 
-                    if self._wake_event.wait(0.75):
+                    if self._wait_wake_monotonic(0.75):
                         break
             except Exception as exc:
                 msg = str(exc)
@@ -288,13 +298,13 @@ class DesktopSocketClient:
                     if not self._refresh_token_sync():
                         self.on_auth_lost("Session expired. Please sign in again.")
                         break
-                self._wake_event.wait(backoff)
+                self._wait_wake_monotonic(backoff)
                 backoff = min(4.0, backoff * 1.5)
                 continue
 
             if not self._stop_event.is_set():
                 self._detach_and_close_async(self._take_current_sio())
-                self._wake_event.wait(backoff)
+                self._wait_wake_monotonic(backoff)
 
     def _refresh_token_sync(self) -> bool:
         try:

@@ -213,7 +213,7 @@ class LinuxPipeWireBackend(VirtualMicBackend):
                 f"--rate={sample_rate}",
                 "--channels=1",
                 "--channel-map=MONO",
-                "--latency=20ms",
+                "--latency=120ms",
                 "--media-role=Communication",
                 "--target=0",
                 "-P",
@@ -222,7 +222,7 @@ class LinuxPipeWireBackend(VirtualMicBackend):
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             bufsize=0,
             start_new_session=True,
         )
@@ -230,7 +230,7 @@ class LinuxPipeWireBackend(VirtualMicBackend):
         # Wait briefly for feeder port and link it straight into <source>:input_MONO
         feeder_port = f"{self._feeder_node_name}:output_MONO"
         target_port = f"{self._source_node_name}:input_MONO"
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if self._player_proc.poll() is not None:
                 break
@@ -245,7 +245,7 @@ class LinuxPipeWireBackend(VirtualMicBackend):
                     link_res = subprocess.run(
                         ["pw-link", feeder_port, target_port],
                         stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
                         timeout=1.5,
                         check=False,
                     )

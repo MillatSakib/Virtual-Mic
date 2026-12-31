@@ -65,23 +65,22 @@ def test_windows_loopback_tcp_ipc_and_token_auth(tmp_path):
 
 
 def test_windows_backend_dedup_wasapi_and_resample():
-    opened_rates: list[int] = []
-    written: list[bytes] = []
+    opened: list[tuple[int, int, float]] = []
+    captured_cb = []
 
     class FakeStream:
-        def __init__(self, samplerate, blocksize, channels, dtype, device, latency):
+        def __init__(self, samplerate, blocksize, channels, dtype, device, latency, callback):
             if samplerate == 16000:
                 raise RuntimeError("Invalid sample rate (simulate VB-CABLE locked at 48 kHz)")
-            opened_rates.append(samplerate)
+            opened.append((samplerate, channels, latency))
+            captured_cb.append(callback)
+            self.active = True
 
         def start(self):
             pass
 
-        def write(self, data):
-            written.append(data)
-
         def stop(self):
-            pass
+            self.active = False
 
         def close(self):
             pass
@@ -107,18 +106,31 @@ def test_windows_backend_dedup_wasapi_and_resample():
         backend = WindowsWasapiBackend()
         backend.start(sample_rate=16000)
         assert backend.is_running() is True
-        assert opened_rates == [48000]  # Fell back cleanly to 48 kHz!
+        # Prefers default_samplerate (48000 Hz), stereo (2 ch) L=R, and 120ms VM-safe latency
+        assert opened == [(48000, 2, 0.12)]
         assert backend.virtual_device_name == "CABLE Input (VB-Audio)"
 
-        # Write 20ms @ 16 kHz (320 samples = 640 bytes) -> resampled to 20ms @ 48 kHz (960 samples = 1920 bytes)
-        pcm_16k = np.zeros(320, dtype="<i2").tobytes()
-        backend.write_pcm(pcm_16k)
-        assert len(written) == 1
-        assert len(written[0]) == 1920
+        # Push 6 x 20ms @ 16 kHz (120ms > 100ms prebuffer) and pull via real-time callback
+        pcm_16k = np.full(320, 1000, dtype="<i2").tobytes()
+        for _ in range(6):
+            backend.write_pcm(pcm_16k)
+
+        outbuf = bytearray(960 * 2 * 2)  # 20ms @ 48kHz stereo int16
+        captured_cb[0](outbuf, 960, None, None)
+        arr = np.frombuffer(bytes(outbuf), dtype="<i2").reshape(-1, 2)
+        assert np.all(arr[:, 0] == arr[:, 1])
+        assert int(np.max(np.abs(arr))) >= 990
+
         backend.stop()
         assert backend.is_running() is False
 
-    # Verify resample preserves length math cleanly
+    # Verify continuous resampler preserves length & eliminates chunk-boundary jump
+    from app.audio_backend.windows_wasapi import _resample_pcm16_mono_continuous
+    chunk1, prev = _resample_pcm16_mono_continuous(np.linspace(0, 1000, 320, dtype="<i2").tobytes(), 16000, 48000, None)
+    chunk2, _ = _resample_pcm16_mono_continuous(np.full(320, 1000, dtype="<i2").tobytes(), 16000, 48000, prev)
+    assert len(chunk1) == 1920 and len(chunk2) == 1920
+    first_of_chunk2 = int(np.frombuffer(chunk2, dtype="<i2")[0])
+    assert abs(first_of_chunk2 - 1000) <= 5
     out = _resample_pcm16_mono(np.full(320, 1000, dtype="<i2").tobytes(), 16000, 48000)
     assert len(out) == 1920
 

@@ -49,7 +49,7 @@ const config = {
   maxTotalSockets: parseIntEnv('MAX_TOTAL_SOCKETS', 100),
   maxSocketsPerUser: parseIntEnv('MAX_SOCKETS_PER_USER', 10),
   maxWsHandshakesPerIpPerMin: parseIntEnv('MAX_WS_HANDSHAKES_PER_IP_PER_MIN', 30),
-  maxAudioFramesPerSec: parseIntEnv('MAX_AUDIO_FRAMES_PER_SEC', 120),
+  maxAudioFramesPerSec: parseIntEnv('MAX_AUDIO_FRAMES_PER_SEC', 160),
   maxControlEventsPerSec: parseIntEnv('MAX_CONTROL_EVENTS_PER_SEC', 20),
   maxHttpConnections: parseIntEnv('MAX_HTTP_CONNECTIONS', 200),
 };

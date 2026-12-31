@@ -1,6 +1,9 @@
 package com.kovence.virtualmic;
 
 import android.Manifest;
+import android.animation.AnimatorSet;
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.ComponentName;
 import android.content.Context;
@@ -21,16 +24,22 @@ import android.os.Message;
 import android.os.Messenger;
 import android.os.PowerManager;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.ImageButton;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.google.android.material.button.MaterialButton;
 import com.google.android.material.snackbar.Snackbar;
+import com.google.android.material.switchmaterial.SwitchMaterial;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -43,8 +52,6 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 
-import com.google.android.material.button.MaterialButton;
-import com.google.android.material.switchmaterial.SwitchMaterial;
 import com.kovence.virtualmic.auth.AuthApiClient;
 import com.kovence.virtualmic.auth.SecureTokenStore;
 import com.kovence.virtualmic.service.MicStreamService;
@@ -53,6 +60,8 @@ import com.kovence.virtualmic.service.ServiceIpc;
 import com.kovence.virtualmic.ui.AudioPulseView;
 import com.kovence.virtualmic.ui.AuthActivity;
 import com.kovence.virtualmic.ui.BatteryGuideDialog;
+import com.kovence.virtualmic.ui.NeonArgonCardView;
+import com.kovence.virtualmic.ui.TonePalette;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -66,12 +75,18 @@ public class MainActivity extends AppCompatActivity {
     private SecureTokenStore.State accountState;
 
     private TextView textAccount;
+    private LinearLayout pillStatusContainer;
+    private View statusDotRing;
+    private View statusDotCore;
     private TextView textStatusPill;
-    private ImageButton btnMicToggle;
+    private View btnMicToggle;
     private AudioPulseView audioPulseView;
     private TextView textMicHint;
+    private TextView[] tonePills;
+    private TextView pillToneAuto;
     private TextView textMetricTime;
     private TextView textMetricRtt;
+    private TextView textSampleRateChip;
     private TextView textPcHeader;
     private TextView textStreamSource;
     private LinearLayout containerDevices;
@@ -80,7 +95,7 @@ public class MainActivity extends AppCompatActivity {
     private SwitchMaterial switchHighRate;
     private MaterialButton btnBatteryFix;
 
-    // Single-source-of-truth UI state
+    // Live UI state (single source of truth)
     private boolean isStreaming = false;
     private boolean serviceConnected = false;
     private boolean lastConnToastState = false;
@@ -89,7 +104,16 @@ public class MainActivity extends AppCompatActivity {
     private String remotePublisherPlatform = "";
     private String remotePublisherDeviceId = "";
     private int lastDesktopCount = 0;
+    private int lastRttMs = -1;
+    private float latestRms = 0f;
     private long localStopCooldownUntilMs = 0L;
+
+    // Voice-reactive neon tone state
+    private int selectedToneOverride = TonePalette.TONE_AUTO;
+    private int activeToneBucket = TonePalette.TONE_QUIET;
+    private long lastToneUiUpdateMs = 0L;
+    private final List<NeonArgonCardView> activeNeonCards = new ArrayList<>();
+    private AnimatorSet dotPulseAnimator;
 
     private boolean serviceBound = false;
     private boolean activityVisible = false;
@@ -134,7 +158,9 @@ public class MainActivity extends AppCompatActivity {
         public void handleMessage(@NonNull Message msg) {
             MainActivity act = ref.get();
             if (act == null) return;
-            if (msg.what == ServiceIpc.MSG_STATE_UPDATE) {
+            if (msg.what == ServiceIpc.MSG_RMS_UPDATE) {
+                act.applyRmsUpdate(Float.intBitsToFloat(msg.arg1), msg.arg2);
+            } else if (msg.what == ServiceIpc.MSG_STATE_UPDATE) {
                 act.applyServiceState(msg.getData());
             } else {
                 super.handleMessage(msg);
@@ -156,11 +182,15 @@ public class MainActivity extends AppCompatActivity {
             serviceBound = false;
             isStreaming = false;
             serviceConnected = false;
+            latestRms = 0f;
             renderStatusPill();
+            renderTonePills();
             audioPulseView.setAudioState(false, false, 0f);
+            syncNeonCards();
         }
     };
 
+    @SuppressLint("ClickableViewAccessibility")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -183,13 +213,29 @@ public class MainActivity extends AppCompatActivity {
         clientMessenger = new Messenger(new ClientHandler(this));
         NotificationHelper.ensureChannels(this);
 
+        FrameLayout logoFrame = findViewById(R.id.logo_frame);
+        if (logoFrame != null) {
+            logoFrame.setClipToOutline(true);
+        }
+
         textAccount = findViewById(R.id.text_account);
+        pillStatusContainer = findViewById(R.id.pill_status_container);
+        statusDotRing = findViewById(R.id.status_dot_ring);
+        statusDotCore = findViewById(R.id.status_dot_core);
         textStatusPill = findViewById(R.id.text_status_pill);
         btnMicToggle = findViewById(R.id.btn_mic_toggle);
         audioPulseView = findViewById(R.id.audio_pulse_view);
         textMicHint = findViewById(R.id.text_mic_hint);
+        tonePills = new TextView[]{
+                findViewById(R.id.pill_tone_quiet),
+                findViewById(R.id.pill_tone_soft),
+                findViewById(R.id.pill_tone_normal),
+                findViewById(R.id.pill_tone_high)
+        };
+        pillToneAuto = findViewById(R.id.pill_tone_auto);
         textMetricTime = findViewById(R.id.text_metric_time);
         textMetricRtt = findViewById(R.id.text_metric_rtt);
+        textSampleRateChip = findViewById(R.id.text_sample_rate_chip);
         textPcHeader = findViewById(R.id.text_pc_header);
         textStreamSource = findViewById(R.id.text_stream_source);
         containerDevices = findViewById(R.id.container_devices);
@@ -199,9 +245,10 @@ public class MainActivity extends AppCompatActivity {
         btnBatteryFix = findViewById(R.id.btn_battery_fix);
 
         String who = accountState.displayName.isEmpty() ? accountState.email : accountState.displayName;
-        textAccount.setText(who + "  •  " + accountState.deviceName);
+        textAccount.setText(who + " • " + accountState.deviceName);
         switchVoiceProcessing.setChecked(accountState.voiceProcessed);
         switchHighRate.setChecked(accountState.sampleRate == 48000);
+        updateSampleRateChip(accountState.sampleRate);
 
         switchVoiceProcessing.setOnCheckedChangeListener((b, checked) -> {
             accountState.voiceProcessed = checked;
@@ -210,15 +257,48 @@ public class MainActivity extends AppCompatActivity {
         switchHighRate.setOnCheckedChangeListener((b, checked) -> {
             accountState.sampleRate = checked ? 48000 : 16000;
             store.save(accountState);
+            updateSampleRateChip(accountState.sampleRate);
         });
 
+        // Smooth press scale on the Canvas studio orb
+        btnMicToggle.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                audioPulseView.setPressedState(true);
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL
+                    || action == MotionEvent.ACTION_OUTSIDE) {
+                audioPulseView.setPressedState(false);
+            }
+            return false;
+        });
         btnMicToggle.setOnClickListener(v -> toggleMic());
+
+        // Tone indicator / optional color preview pills (real live RMS drives Auto mode)
+        for (int i = 0; i < tonePills.length; i++) {
+            final int tier = i;
+            tonePills[i].setOnClickListener(v -> {
+                if (!isStreaming) return;
+                selectedToneOverride = (selectedToneOverride == tier) ? TonePalette.TONE_AUTO : tier;
+                audioPulseView.setToneOverride(selectedToneOverride);
+                syncNeonCards();
+                renderTonePills();
+            });
+        }
+        pillToneAuto.setOnClickListener(v -> {
+            if (!isStreaming) return;
+            selectedToneOverride = TonePalette.TONE_AUTO;
+            audioPulseView.setToneOverride(TonePalette.TONE_AUTO);
+            syncNeonCards();
+            renderTonePills();
+        });
+
         btnBatteryFix.setOnClickListener(v -> requestIgnoreBatteryOptimization());
         findViewById(R.id.btn_oem_guide).setOnClickListener(v -> BatteryGuideDialog.showOemGuide(this));
         findViewById(R.id.btn_logout).setOnClickListener(v -> logout());
 
-        // Start cleanly in Ready state until service/presence confirms live state
         renderStatusPill();
+        renderTonePills();
     }
 
     @Override
@@ -231,11 +311,13 @@ public class MainActivity extends AppCompatActivity {
         presenceHandler.removeCallbacks(presencePollRunnable);
         presenceHandler.post(presencePollRunnable);
         refreshSurvivalChecklist();
+        updateDotPulseAnimation();
     }
 
     @Override
     protected void onStop() {
         activityVisible = false;
+        stopDotPulseAnimation();
         presenceHandler.removeCallbacks(presencePollRunnable);
         if (serviceBound) {
             sendToService(ServiceIpc.MSG_UNREGISTER_CLIENT);
@@ -255,6 +337,11 @@ public class MainActivity extends AppCompatActivity {
         if (textSurvivalStatus != null) {
             refreshSurvivalChecklist();
         }
+    }
+
+    private void updateSampleRateChip(int rate) {
+        if (textSampleRateChip == null) return;
+        textSampleRateChip.setText(rate == 48000 ? "48 kHz" : "16 kHz");
     }
 
     private void toggleMic() {
@@ -298,7 +385,12 @@ public class MainActivity extends AppCompatActivity {
         ContextCompat.startForegroundService(this, startIntent);
         isStreaming = true;
         serviceConnected = false;
+        latestRms = 0f;
+        lastRttMs = -1;
+        selectedToneOverride = TonePalette.TONE_AUTO;
+        audioPulseView.setToneOverride(TonePalette.TONE_AUTO);
         renderMicVisuals(0f, 0L, 0);
+        syncNeonCards();
     }
 
     private void stopMicService() {
@@ -316,11 +408,42 @@ public class MainActivity extends AppCompatActivity {
         remoteAnyStreaming = false;
         remotePublisherName = "";
         remotePublisherDeviceId = "";
-        localStopCooldownUntilMs = android.os.SystemClock.elapsedRealtime() + 4500L;
+        latestRms = 0f;
+        lastRttMs = -1;
+        selectedToneOverride = TonePalette.TONE_AUTO;
+        activeToneBucket = TonePalette.TONE_QUIET;
+        localStopCooldownUntilMs = SystemClock.elapsedRealtime() + 4500L;
         lastDevicesSignature = "";
+        audioPulseView.setToneOverride(TonePalette.TONE_AUTO);
         renderMicVisuals(0f, 0L, 0);
+        syncNeonCards();
         if (wasLive) {
             showStatusToast("● Disconnected", false);
+        }
+    }
+
+    /**
+     * Zero-allocation high-frequency (~30 Hz) RMS fast path from MicStreamService.
+     */
+    private void applyRmsUpdate(float rms, int rttMs) {
+        if (!isStreaming) return;
+        latestRms = Math.max(0f, Math.min(1f, rms));
+        audioPulseView.setRms(latestRms);
+        for (int i = 0; i < activeNeonCards.size(); i++) {
+            activeNeonCards.get(i).updateLiveRms(latestRms);
+        }
+        if (serviceConnected && rttMs != lastRttMs) {
+            lastRttMs = rttMs;
+            textMetricRtt.setText(rttMs + " ms");
+        }
+        if (selectedToneOverride == TonePalette.TONE_AUTO) {
+            int nextBucket = TonePalette.classifyRms(latestRms);
+            long now = SystemClock.uptimeMillis();
+            if (nextBucket != activeToneBucket && now - lastToneUiUpdateMs >= 200L) {
+                activeToneBucket = nextBucket;
+                lastToneUiUpdateMs = now;
+                renderTonePills();
+            }
         }
     }
 
@@ -353,8 +476,8 @@ public class MainActivity extends AppCompatActivity {
         isStreaming = streaming;
         serviceConnected = nowConnected;
         lastDesktopCount = desktopCount;
+        latestRms = streaming ? Math.max(0f, Math.min(1f, rms)) : 0f;
 
-        // Only update live stream source from service while actively streaming (avoids stale state on launch/stop!)
         if (streaming) {
             localStopCooldownUntilMs = 0L;
             remoteAnyStreaming = anyStreaming;
@@ -367,7 +490,7 @@ public class MainActivity extends AppCompatActivity {
             remotePublisherDeviceId = "";
         }
 
-        renderMicVisuals(rms, elapsed, rttMs);
+        renderMicVisuals(latestRms, elapsed, rttMs);
 
         if (deviceBlocked != null && !deviceBlocked.isEmpty()) {
             Toast.makeText(this, deviceBlocked, Toast.LENGTH_LONG).show();
@@ -380,28 +503,42 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void syncNeonCards() {
+        for (int i = 0; i < activeNeonCards.size(); i++) {
+            activeNeonCards.get(i).setNeonState(isStreaming, latestRms, selectedToneOverride);
+        }
+    }
+
     private void renderStatusPill() {
         String text;
         int textColor;
+        int dotColor;
         int bgColor;
         int strokeColor;
+        boolean shouldPulse = false;
 
         if (isStreaming) {
             if (!serviceConnected) {
-                text = "● Connecting...";
-                textColor = Color.parseColor("#FCD34D");
+                text = "Connecting...";
+                textColor = Color.parseColor("#FFFCD34D");
+                dotColor = Color.parseColor("#FFF59E0B");
                 bgColor = Color.parseColor("#22F59E0B");
-                strokeColor = Color.parseColor("#55F59E0B");
+                strokeColor = Color.parseColor("#59F59E0B");
+                shouldPulse = true;
             } else if (lastDesktopCount > 0) {
-                text = "● Connected • Streaming";
-                textColor = Color.parseColor("#6EE7B7");
-                bgColor = Color.parseColor("#2210B981");
-                strokeColor = Color.parseColor("#5510B981");
+                text = "Connected • Streaming";
+                textColor = Color.parseColor("#FF4ADE80");
+                dotColor = Color.parseColor("#FF22C55E");
+                bgColor = Color.parseColor("#1F22C55E");
+                strokeColor = Color.parseColor("#5922C55E");
+                shouldPulse = true;
             } else {
-                text = "● Connected • Waiting for PC";
-                textColor = Color.parseColor("#7DD3FC");
-                bgColor = Color.parseColor("#2238BDF8");
-                strokeColor = Color.parseColor("#5538BDF8");
+                text = "Connected • Waiting for PC";
+                textColor = Color.parseColor("#FF7DD3FC");
+                dotColor = Color.parseColor("#FF38BDF8");
+                bgColor = Color.parseColor("#1F38BDF8");
+                strokeColor = Color.parseColor("#5938BDF8");
+                shouldPulse = true;
             }
         } else {
             String selfId = store != null ? store.load().deviceId : "";
@@ -409,43 +546,138 @@ public class MainActivity extends AppCompatActivity {
                     && remotePublisherName != null && !remotePublisherName.isEmpty()
                     && (remotePublisherDeviceId == null || !remotePublisherDeviceId.equals(selfId));
             if (otherPhoneLive) {
-                text = "● Let's Connect • Live on " + remotePublisherName;
-                textColor = Color.parseColor("#FCD34D");
-                bgColor = Color.parseColor("#22F59E0B");
+                text = "Let's Connect • Live on " + remotePublisherName;
+                textColor = Color.parseColor("#FFFCD34D");
+                dotColor = Color.parseColor("#FFF59E0B");
+                bgColor = Color.parseColor("#1FF59E0B");
                 strokeColor = Color.parseColor("#55F59E0B");
             } else {
-                text = "● Let's Connect";
-                textColor = Color.parseColor("#CBD5E1");
-                bgColor = Color.parseColor("#FF151F35");
-                strokeColor = Color.parseColor("#FF253452");
+                text = "Let's Connect";
+                textColor = Color.parseColor("#FF94A3B8");
+                dotColor = Color.parseColor("#FF64748B");
+                bgColor = Color.parseColor("#FF182233");
+                strokeColor = Color.parseColor("#FF27344A");
             }
         }
 
+        float d = getResources().getDisplayMetrics().density;
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setShape(GradientDrawable.RECTANGLE);
         pillBg.setCornerRadius(999f);
         pillBg.setColor(bgColor);
-        pillBg.setStroke(Math.max(1, (int) getResources().getDisplayMetrics().density), strokeColor);
+        pillBg.setStroke(Math.max(1, (int) d), strokeColor);
+        pillStatusContainer.setBackground(pillBg);
 
-        textStatusPill.setBackground(pillBg);
+        GradientDrawable dotCoreBg = new GradientDrawable();
+        dotCoreBg.setShape(GradientDrawable.OVAL);
+        dotCoreBg.setColor(dotColor);
+        statusDotCore.setBackground(dotCoreBg);
+
+        GradientDrawable dotRingBg = new GradientDrawable();
+        dotRingBg.setShape(GradientDrawable.OVAL);
+        dotRingBg.setColor(dotColor);
+        statusDotRing.setBackground(dotRingBg);
+        statusDotRing.setVisibility(shouldPulse ? View.VISIBLE : View.INVISIBLE);
+
         textStatusPill.setText(text);
         textStatusPill.setTextColor(textColor);
+        updateDotPulseAnimation();
+    }
+
+    private void updateDotPulseAnimation() {
+        boolean shouldPulse = activityVisible && isStreaming;
+        if (!shouldPulse) {
+            stopDotPulseAnimation();
+            return;
+        }
+        if (dotPulseAnimator != null && dotPulseAnimator.isRunning()) return;
+        ObjectAnimator sx = ObjectAnimator.ofFloat(statusDotRing, View.SCALE_X, 1f, 1.9f);
+        ObjectAnimator sy = ObjectAnimator.ofFloat(statusDotRing, View.SCALE_Y, 1f, 1.9f);
+        ObjectAnimator alpha = ObjectAnimator.ofFloat(statusDotRing, View.ALPHA, 0.85f, 0f);
+        sx.setRepeatCount(ValueAnimator.INFINITE);
+        sy.setRepeatCount(ValueAnimator.INFINITE);
+        alpha.setRepeatCount(ValueAnimator.INFINITE);
+        dotPulseAnimator = new AnimatorSet();
+        dotPulseAnimator.playTogether(sx, sy, alpha);
+        dotPulseAnimator.setDuration(1400L);
+        dotPulseAnimator.start();
+    }
+
+    private void stopDotPulseAnimation() {
+        if (dotPulseAnimator != null) {
+            dotPulseAnimator.cancel();
+            dotPulseAnimator = null;
+        }
+        if (statusDotRing != null) {
+            statusDotRing.setScaleX(1f);
+            statusDotRing.setScaleY(1f);
+            statusDotRing.setAlpha(0f);
+        }
+    }
+
+    private void renderTonePills() {
+        if (tonePills == null || pillToneAuto == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        int highlightedTier = selectedToneOverride >= 0 ? selectedToneOverride : activeToneBucket;
+
+        for (int i = 0; i < tonePills.length; i++) {
+            TextView tv = tonePills[i];
+            boolean active = isStreaming && (i == highlightedTier);
+            int accent = TonePalette.PRESETS[i].accent;
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.RECTANGLE);
+            bg.setCornerRadius(999f);
+            if (active) {
+                bg.setColor(TonePalette.withAlpha(accent, 30));
+                bg.setStroke(Math.max(1, (int) (1.1f * d)), accent);
+                tv.setTextColor(Color.parseColor("#FFE8EEF8"));
+            } else {
+                bg.setColor(Color.parseColor("#FF141D2B"));
+                bg.setStroke(Math.max(1, (int) d), Color.parseColor("#FF222E42"));
+                tv.setTextColor(Color.parseColor(isStreaming ? "#FF8A9BB5" : "#FF64748B"));
+            }
+            tv.setBackground(bg);
+            tv.setAlpha(isStreaming ? 1f : 0.52f);
+            tv.setEnabled(isStreaming);
+        }
+
+        boolean autoActive = isStreaming && selectedToneOverride == TonePalette.TONE_AUTO;
+        GradientDrawable autoBg = new GradientDrawable();
+        autoBg.setShape(GradientDrawable.RECTANGLE);
+        autoBg.setCornerRadius(999f);
+        if (autoActive) {
+            autoBg.setColor(Color.parseColor("#1A38BDF8"));
+            autoBg.setStroke(Math.max(1, (int) d), Color.parseColor("#8838BDF8"));
+            pillToneAuto.setTextColor(Color.parseColor("#FFE8EEF8"));
+        } else {
+            autoBg.setColor(Color.parseColor("#FF141D2B"));
+            autoBg.setStroke(Math.max(1, (int) d), Color.parseColor("#FF222E42"));
+            pillToneAuto.setTextColor(Color.parseColor(isStreaming ? "#FF8A9BB5" : "#FF64748B"));
+        }
+        pillToneAuto.setBackground(autoBg);
+        pillToneAuto.setAlpha(isStreaming ? 1f : 0.52f);
+        pillToneAuto.setEnabled(isStreaming);
     }
 
     private void renderMicVisuals(float rms, long elapsedSec, int rttMs) {
         renderStatusPill();
         audioPulseView.setAudioState(isStreaming, serviceConnected, rms);
+        if (isStreaming && selectedToneOverride == TonePalette.TONE_AUTO) {
+            activeToneBucket = TonePalette.classifyRms(rms);
+        }
+        renderTonePills();
 
         if (isStreaming) {
-            btnMicToggle.setBackgroundResource(R.drawable.bg_mic_live);
             textMicHint.setText("Streaming continuously in background • Tap to stop");
             textMetricTime.setText(String.format("%02d:%02d", elapsedSec / 60, elapsedSec % 60));
             textMetricRtt.setText(serviceConnected ? (rttMs + " ms") : "-- ms");
+            lastRttMs = serviceConnected ? rttMs : -1;
         } else {
-            btnMicToggle.setBackgroundResource(R.drawable.bg_mic_idle);
-            textMicHint.setText("Tap to keep microphone live in background");
+            textMicHint.setText("Microphone inactive • Tap to start streaming");
             textMetricTime.setText("00:00");
             textMetricRtt.setText("-- ms");
+            lastRttMs = -1;
         }
 
         switchVoiceProcessing.setEnabled(!isStreaming);
@@ -456,10 +688,10 @@ public class MainActivity extends AppCompatActivity {
         float d = getResources().getDisplayMetrics().density;
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextSize(10f);
+        tv.setTextSize(9.5f);
         tv.setTypeface(null, Typeface.BOLD);
         tv.setTextColor(textColor);
-        tv.setPadding((int) (7 * d), (int) (2 * d), (int) (7 * d), (int) (2 * d));
+        tv.setPadding((int) (6.5f * d), (int) (2 * d), (int) (6.5f * d), (int) (2 * d));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(999f);
         bg.setColor(bgColor);
@@ -468,9 +700,47 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        lp.setMarginStart((int) (6 * d));
+        lp.setMarginStart((int) (5 * d));
         tv.setLayoutParams(lp);
         return tv;
+    }
+
+    private MaterialButton makeActionButton(
+            String label,
+            int textColor,
+            int bgColor,
+            int strokeColor,
+            boolean addEndMargin,
+            View.OnClickListener onClick
+    ) {
+        float d = getResources().getDisplayMetrics().density;
+        MaterialButton btn = new MaterialButton(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextSize(11.5f);
+        btn.setTypeface(null, Typeface.BOLD);
+        btn.setTextColor(textColor);
+        btn.setInsetTop(0);
+        btn.setInsetBottom(0);
+        btn.setMinWidth(0);
+        btn.setMinimumWidth(0);
+        btn.setMinHeight(0);
+        btn.setMinimumHeight(0);
+        btn.setSingleLine(true);
+        btn.setEllipsize(TextUtils.TruncateAt.END);
+        btn.setCornerRadius((int) (9.5f * d));
+        btn.setPadding((int) (10 * d), 0, (int) (10 * d), 0);
+        btn.setBackgroundTintList(ColorStateList.valueOf(bgColor));
+        btn.setStrokeColor(ColorStateList.valueOf(strokeColor));
+        btn.setStrokeWidth(Math.max(1, (int) d));
+        btn.setRippleColor(ColorStateList.valueOf(TonePalette.withAlpha(strokeColor, 48)));
+        btn.setOnClickListener(onClick);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, (int) (35 * d), 1f);
+        if (addEndMargin) {
+            lp.setMarginEnd((int) (8 * d));
+        }
+        btn.setLayoutParams(lp);
+        return btn;
     }
 
     private void renderDevicesList(
@@ -493,13 +763,15 @@ public class MainActivity extends AppCompatActivity {
         if (anyStreaming && pubName != null && !pubName.isEmpty()) {
             String plat = (pubPlatform != null && !pubPlatform.isEmpty()) ? (" (" + pubPlatform + ")") : "";
             textStreamSource.setText("Streaming from " + pubName + plat);
-            textStreamSource.setTextColor(ContextCompat.getColor(this, R.color.vm_green));
+            textStreamSource.setTextColor(ContextCompat.getColor(this, R.color.vm_green_text));
         } else {
-            textStreamSource.setText("No active stream");
+            textStreamSource.setText("No active audio stream");
             textStreamSource.setTextColor(ContextCompat.getColor(this, R.color.vm_text_secondary));
         }
 
+        activeNeonCards.clear();
         containerDevices.removeAllViews();
+
         JSONArray arr;
         try {
             arr = new JSONArray(allDevicesJson != null ? allDevicesJson : "[]");
@@ -511,7 +783,7 @@ public class MainActivity extends AppCompatActivity {
             TextView empty = new TextView(this);
             empty.setText("No devices registered yet.");
             empty.setTextColor(ContextCompat.getColor(this, R.color.vm_text_muted));
-            empty.setTextSize(12.5f);
+            empty.setTextSize(12f);
             containerDevices.addView(empty);
             return;
         }
@@ -519,7 +791,7 @@ public class MainActivity extends AppCompatActivity {
         final String selfId = store.load().deviceId;
         final float d = getResources().getDisplayMetrics().density;
 
-        // Sort current device ("You") first for immediate visual clarity
+        // Sort current device ("You") first
         List<JSONObject> sorted = new ArrayList<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject obj = arr.optJSONObject(i);
@@ -531,7 +803,8 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        for (JSONObject dev : sorted) {
+        for (int idx = 0; idx < sorted.size(); idx++) {
+            final JSONObject dev = sorted.get(idx);
             final String devId = dev.optString("deviceId", "");
             final String devName = dev.optString("deviceName", "Device");
             final String plat = dev.optString("platform", "");
@@ -541,35 +814,77 @@ public class MainActivity extends AppCompatActivity {
             final boolean blocked = dev.optBoolean("blocked", false);
             final boolean micAllowed = dev.optBoolean("micAllowed", true);
             final boolean isSelf = selfId != null && selfId.equals(devId);
+            final boolean isLast = (idx == sorted.size() - 1);
 
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackgroundResource(R.drawable.bg_device_row);
-            card.setPadding((int) (12 * d), (int) (10 * d), (int) (12 * d), (int) (10 * d));
+            final boolean showNeon = devLive && !blocked;
+
+            // Outer container: NeonArgonCardView for live devices, clean static border otherwise
+            ViewGroup cardHost;
+            if (showNeon) {
+                NeonArgonCardView neonCard = new NeonArgonCardView(this);
+                neonCard.setNeonState(true, latestRms, selectedToneOverride);
+                activeNeonCards.add(neonCard);
+                cardHost = neonCard;
+            } else {
+                FrameLayout plainCard = new FrameLayout(this);
+                plainCard.setBackgroundResource(R.drawable.bg_device_row);
+                cardHost = plainCard;
+            }
+
             LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             );
-            cardLp.bottomMargin = (int) (8 * d);
-            card.setLayoutParams(cardLp);
+            cardLp.bottomMargin = isLast ? 0 : (int) (10 * d);
+            cardHost.setLayoutParams(cardLp);
+
+            LinearLayout inner = new LinearLayout(this);
+            inner.setOrientation(LinearLayout.VERTICAL);
+            inner.setPadding((int) (12 * d), (int) (11 * d), (int) (12 * d), (int) (11 * d));
 
             LinearLayout topRow = new LinearLayout(this);
             topRow.setOrientation(LinearLayout.HORIZONTAL);
             topRow.setGravity(Gravity.CENTER_VERTICAL);
 
-            // Colored status dot
-            TextView dot = new TextView(this);
-            dot.setText("●");
-            dot.setTextSize(12f);
-            int dotColor;
-            if (blocked) dotColor = Color.parseColor("#EF4444");
-            else if (devLive) dotColor = Color.parseColor("#10B981");
-            else if (online) dotColor = Color.parseColor("mobile".equals(role) ? "#38BDF8" : "#60A5FA");
-            else dotColor = Color.parseColor("#475569");
-            dot.setTextColor(dotColor);
-            dot.setPadding(0, 0, (int) (10 * d), 0);
-            topRow.addView(dot);
+            // Crisp 36dp rounded device icon box
+            FrameLayout iconBox = new FrameLayout(this);
+            LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams((int) (36 * d), (int) (36 * d));
+            boxLp.setMarginEnd((int) (11 * d));
+            GradientDrawable iconBg = new GradientDrawable();
+            iconBg.setShape(GradientDrawable.RECTANGLE);
+            iconBg.setCornerRadius(10 * d);
+            int iconTint;
+            if (blocked) {
+                iconBg.setColor(Color.parseColor("#24EF4444"));
+                iconBg.setStroke(Math.max(1, (int) d), Color.parseColor("#55EF4444"));
+                iconTint = Color.parseColor("#FFFCA5A5");
+            } else if (devLive) {
+                iconBg.setColor(Color.parseColor("#2010B981"));
+                iconBg.setStroke(Math.max(1, (int) d), Color.parseColor("#5522C55E"));
+                iconTint = Color.parseColor("#FF4ADE80");
+            } else if (online && "desktop".equals(role)) {
+                iconBg.setColor(Color.parseColor("#1A38BDF8"));
+                iconBg.setStroke(Math.max(1, (int) d), Color.parseColor("#4438BDF8"));
+                iconTint = Color.parseColor("#FF38BDF8");
+            } else if (online) {
+                iconBg.setColor(Color.parseColor("#1A3B82F6"));
+                iconBg.setStroke(Math.max(1, (int) d), Color.parseColor("#443B82F6"));
+                iconTint = Color.parseColor("#FF7DD3FC");
+            } else {
+                iconBg.setColor(Color.parseColor("#FF182233"));
+                iconBg.setStroke(Math.max(1, (int) d), Color.parseColor("#FF222E42"));
+                iconTint = Color.parseColor("#FF64748B");
+            }
+            iconBox.setBackground(iconBg);
 
-            // Name + badges + subtitle column
+            ImageView iconIv = new ImageView(this);
+            int iconRes = "mobile".equals(role) ? R.drawable.ic_device_phone : R.drawable.ic_device_pc;
+            iconIv.setImageResource(iconRes);
+            iconIv.setColorFilter(iconTint);
+            FrameLayout.LayoutParams ivLp = new FrameLayout.LayoutParams((int) (18 * d), (int) (18 * d), Gravity.CENTER);
+            iconBox.addView(iconIv, ivLp);
+            topRow.addView(iconBox, boxLp);
+
+            // Name + pills + status line
             LinearLayout infoCol = new LinearLayout(this);
             infoCol.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
@@ -585,136 +900,142 @@ public class MainActivity extends AppCompatActivity {
             nameTv.setTextColor(ContextCompat.getColor(this, R.color.vm_text_primary));
             nameTv.setTextSize(13.5f);
             nameTv.setTypeface(null, Typeface.BOLD);
-            titleRow.addView(nameTv);
+            nameTv.setSingleLine(true);
+            nameTv.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            nameLp.weight = 0f;
+            titleRow.addView(nameTv, nameLp);
 
             if (isSelf) {
-                titleRow.addView(makeBadge("You", Color.parseColor("#7DD3FC"), Color.parseColor("#2238BDF8"), Color.parseColor("#5538BDF8")));
+                titleRow.addView(makeBadge(
+                        "You",
+                        Color.parseColor("#FF7DD3FC"),
+                        Color.parseColor("#243B82F6"),
+                        Color.parseColor("#553B82F6")
+                ));
             }
             if (blocked) {
-                titleRow.addView(makeBadge("Blocked", Color.parseColor("#FCA5A5"), Color.parseColor("#22EF4444"), Color.parseColor("#55EF4444")));
+                titleRow.addView(makeBadge(
+                        "Blocked",
+                        Color.parseColor("#FFFCA5A5"),
+                        Color.parseColor("#24EF4444"),
+                        Color.parseColor("#55EF4444")
+                ));
             } else if (devLive) {
-                titleRow.addView(makeBadge("LIVE", Color.parseColor("#6EE7B7"), Color.parseColor("#2210B981"), Color.parseColor("#5510B981")));
+                titleRow.addView(makeBadge(
+                        "• LIVE",
+                        Color.parseColor("#FF4ADE80"),
+                        Color.parseColor("#2422C55E"),
+                        Color.parseColor("#5522C55E")
+                ));
+            } else if (isSelf) {
+                titleRow.addView(makeBadge(
+                        "Idle",
+                        Color.parseColor("#FF94A3B8"),
+                        Color.parseColor("#FF182233"),
+                        Color.parseColor("#FF2A3950")
+                ));
             } else if ("desktop".equals(role) && !micAllowed) {
-                titleRow.addView(makeBadge("Mic OFF", Color.parseColor("#FCD34D"), Color.parseColor("#22F59E0B"), Color.parseColor("#55F59E0B")));
+                titleRow.addView(makeBadge(
+                        "Mic OFF",
+                        Color.parseColor("#FFFCD34D"),
+                        Color.parseColor("#24F59E0B"),
+                        Color.parseColor("#55F59E0B")
+                ));
             }
 
+            // Subtitle with colored status dot
             TextView subTv = new TextView(this);
+            String platNice = plat.isEmpty() ? role : (Character.toUpperCase(plat.charAt(0)) + plat.substring(1));
             String stateWord;
+            int subColor;
             if (blocked) {
                 stateWord = "Blocked from account";
+                subColor = Color.parseColor("#FFFCA5A5");
             } else if (devLive) {
                 stateWord = "Streaming audio";
+                subColor = Color.parseColor("#FF8A9BB5");
+            } else if (isSelf) {
+                stateWord = "Not streaming";
+                subColor = Color.parseColor("#FF8A9BB5");
             } else if ("desktop".equals(role) && online) {
                 stateWord = micAllowed ? "Online • Listening enabled" : "Online • Mic paused";
+                subColor = micAllowed ? Color.parseColor("#FF38BDF8") : Color.parseColor("#FFFCD34D");
+            } else if (online) {
+                stateWord = "Online";
+                subColor = Color.parseColor("#FF38BDF8");
             } else {
-                stateWord = online ? "Online" : "Offline";
+                stateWord = "Offline";
+                subColor = Color.parseColor("#FF64748B");
             }
-            String platNice = plat.isEmpty() ? role : (Character.toUpperCase(plat.charAt(0)) + plat.substring(1));
-            subTv.setText(platNice + " • " + stateWord);
-            subTv.setTextColor(ContextCompat.getColor(this, R.color.vm_text_muted));
+            String prefixDot = (online && !devLive && !blocked) ? "● " : "";
+            subTv.setText(prefixDot + platNice + " • " + stateWord);
+            subTv.setTextColor(subColor);
             subTv.setTextSize(11.5f);
+            subTv.setSingleLine(true);
+            subTv.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            subLp.topMargin = (int) (2 * d);
 
             infoCol.addView(titleRow);
-            infoCol.addView(subTv);
+            infoCol.addView(subTv, subLp);
             topRow.addView(infoCol, infoLp);
-            card.addView(topRow);
+            inner.addView(topRow);
 
+            // Sleek equal-width outlined/tinted action buttons on non-self devices
             if (!isSelf && !devId.isEmpty()) {
                 LinearLayout actionsRow = new LinearLayout(this);
                 actionsRow.setOrientation(LinearLayout.HORIZONTAL);
-                actionsRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                actionsRow.setGravity(Gravity.CENTER_VERTICAL);
                 LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 );
-                actionsLp.topMargin = (int) (8 * d);
+                actionsLp.topMargin = (int) (10 * d);
                 actionsRow.setLayoutParams(actionsLp);
 
-                if ("desktop".equals(role) && !blocked) {
-                    MaterialButton micBtn = new MaterialButton(this);
-                    micBtn.setText(micAllowed ? "Mic ON" : "Mic OFF");
-                    micBtn.setAllCaps(false);
-                    micBtn.setTextSize(11.5f);
-                    micBtn.setTypeface(null, Typeface.BOLD);
-                    micBtn.setTextColor(Color.WHITE);
-                    micBtn.setInsetTop(0);
-                    micBtn.setInsetBottom(0);
-                    micBtn.setMinWidth(0);
-                    micBtn.setMinimumWidth(0);
-                    micBtn.setMinHeight(0);
-                    micBtn.setMinimumHeight(0);
-                    micBtn.setCornerRadius((int) (8 * d));
-                    micBtn.setPadding((int) (12 * d), (int) (4 * d), (int) (12 * d), (int) (4 * d));
-                    micBtn.setBackgroundTintList(ColorStateList.valueOf(
-                            Color.parseColor(micAllowed ? "#059669" : "#B45309")
+                boolean hasMicBtn = "desktop".equals(role) && !blocked;
+                boolean hasRemoveBtn = !online;
+
+                if (hasMicBtn) {
+                    actionsRow.addView(makeActionButton(
+                            micAllowed ? "Mic ON" : "Mic OFF",
+                            Color.parseColor(micAllowed ? "#FF4ADE80" : "#FFFCD34D"),
+                            Color.parseColor(micAllowed ? "#1822C55E" : "#1CF59E0B"),
+                            Color.parseColor(micAllowed ? "#5922C55E" : "#59F59E0B"),
+                            true,
+                            v -> performDeviceMicAccessAction(devId, devName, !micAllowed)
                     ));
-                    micBtn.setStrokeColor(ColorStateList.valueOf(
-                            Color.parseColor(micAllowed ? "#10B981" : "#F59E0B")
-                    ));
-                    micBtn.setStrokeWidth(Math.max(1, (int) (0.8f * d)));
-                    micBtn.setOnClickListener(v -> performDeviceMicAccessAction(devId, devName, !micAllowed));
-                    LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT, (int) (32 * d)
-                    );
-                    micLp.setMarginEnd((int) (8 * d));
-                    actionsRow.addView(micBtn, micLp);
                 }
 
-                if (!online) {
-                    MaterialButton removeBtn = new MaterialButton(this);
-                    removeBtn.setText("Remove");
-                    removeBtn.setAllCaps(false);
-                    removeBtn.setTextSize(11.5f);
-                    removeBtn.setTypeface(null, Typeface.BOLD);
-                    removeBtn.setInsetTop(0);
-                    removeBtn.setInsetBottom(0);
-                    removeBtn.setMinWidth(0);
-                    removeBtn.setMinimumWidth(0);
-                    removeBtn.setMinHeight(0);
-                    removeBtn.setMinimumHeight(0);
-                    removeBtn.setCornerRadius((int) (8 * d));
-                    removeBtn.setPadding((int) (14 * d), (int) (4 * d), (int) (14 * d), (int) (4 * d));
-                    removeBtn.setTextColor(Color.parseColor("#E2E8F0"));
-                    removeBtn.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#1E293B")));
-                    removeBtn.setStrokeColor(ColorStateList.valueOf(Color.parseColor("#475569")));
-                    removeBtn.setStrokeWidth(Math.max(1, (int) d));
-                    removeBtn.setOnClickListener(v -> confirmRemoveDevice(devId, devName, blocked));
-                    LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT, (int) (32 * d)
-                    );
-                    rmLp.setMarginEnd((int) (8 * d));
-                    actionsRow.addView(removeBtn, rmLp);
+                if (hasRemoveBtn) {
+                    actionsRow.addView(makeActionButton(
+                            "Remove",
+                            Color.parseColor("#FFCBD5E1"),
+                            Color.parseColor("#FF182233"),
+                            Color.parseColor("#FF334155"),
+                            true,
+                            v -> confirmRemoveDevice(devId, devName, blocked)
+                    ));
                 }
 
-                MaterialButton btn = new MaterialButton(this);
-                btn.setText(blocked ? "Unblock" : "Block");
-                btn.setAllCaps(false);
-                btn.setTextSize(11.5f);
-                btn.setTypeface(null, Typeface.BOLD);
-                btn.setTextColor(Color.WHITE);
-                btn.setInsetTop(0);
-                btn.setInsetBottom(0);
-                btn.setMinWidth(0);
-                btn.setMinimumWidth(0);
-                btn.setMinHeight(0);
-                btn.setMinimumHeight(0);
-                btn.setCornerRadius((int) (8 * d));
-                btn.setPadding((int) (14 * d), (int) (4 * d), (int) (14 * d), (int) (4 * d));
-                btn.setBackgroundTintList(ColorStateList.valueOf(
-                        Color.parseColor(blocked ? "#059669" : "#DC2626")
+                actionsRow.addView(makeActionButton(
+                        blocked ? "Unblock" : "Block",
+                        Color.parseColor(blocked ? "#FF4ADE80" : "#FFFCA5A5"),
+                        Color.parseColor(blocked ? "#1822C55E" : "#1AEF4444"),
+                        Color.parseColor(blocked ? "#5922C55E" : "#59EF4444"),
+                        false,
+                        v -> confirmToggleBlock(devId, devName, blocked)
                 ));
-                btn.setStrokeColor(ColorStateList.valueOf(
-                        Color.parseColor(blocked ? "#10B981" : "#EF4444")
-                ));
-                btn.setStrokeWidth(Math.max(1, (int) (0.8f * d)));
-                btn.setOnClickListener(v -> confirmToggleBlock(devId, devName, blocked));
-                LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, (int) (32 * d)
-                );
-                actionsRow.addView(btn, btnLp);
-                card.addView(actionsRow);
+
+                inner.addView(actionsRow);
             }
 
-            containerDevices.addView(card);
+            cardHost.addView(inner);
+            containerDevices.addView(cardHost);
         }
     }
 
@@ -750,7 +1071,7 @@ public class MainActivity extends AppCompatActivity {
         bg.setColor(Color.parseColor("#FF0F172A"));
         bg.setStroke(
                 Math.max(1, (int) (1.2f * d)),
-                Color.parseColor(isConnectedState ? "#FF10B981" : "#FFF59E0B")
+                Color.parseColor(isConnectedState ? "#FF22C55E" : "#FFF59E0B")
         );
         sbView.setBackground(bg);
         sbView.setElevation(8 * d);
@@ -764,7 +1085,7 @@ public class MainActivity extends AppCompatActivity {
         }
         TextView tv = sbView.findViewById(com.google.android.material.R.id.snackbar_text);
         if (tv != null) {
-            tv.setTextColor(Color.parseColor(isConnectedState ? "#A7F3D0" : "#FDE68A"));
+            tv.setTextColor(Color.parseColor(isConnectedState ? "#FF4ADE80" : "#FFFDE68A"));
             tv.setTypeface(null, Typeface.BOLD);
             tv.setTextSize(13f);
             tv.setGravity(Gravity.CENTER);
@@ -899,8 +1220,8 @@ public class MainActivity extends AppCompatActivity {
             // Ignore stale server presence pointing to THIS phone while stopped/cooling down
             boolean staleSelfLive = !isStreaming && anyLive
                     && ((selfId != null && selfId.equals(pubDeviceId))
-                    || android.os.SystemClock.elapsedRealtime() < localStopCooldownUntilMs);
-            boolean effectiveLive = staleSelfLive ? false : anyLive;
+                    || SystemClock.elapsedRealtime() < localStopCooldownUntilMs);
+            boolean effectiveLive = !staleSelfLive && anyLive;
             String effectivePubName = staleSelfLive ? "" : pubName;
             String effectivePubPlatform = staleSelfLive ? "" : pubPlatform;
             String effectivePubDeviceId = staleSelfLive ? "" : pubDeviceId;

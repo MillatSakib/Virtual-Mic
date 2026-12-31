@@ -82,7 +82,7 @@ class LinuxPulseBackend(VirtualMicBackend):
                     "--format=s16le",
                     f"--rate={int(sample_rate)}",
                     "--channels=1",
-                    "--latency-msec=25",
+                    "--latency-msec=120",
                     f"--device={self._sink_name}",
                 ],
                 stdin=subprocess.PIPE,

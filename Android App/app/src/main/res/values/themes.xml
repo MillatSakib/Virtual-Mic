@@ -6,8 +6,8 @@
         <item name="android:windowBackground">@color/vm_bg</item>
         <item name="colorSurface">@color/vm_surface</item>
         <item name="colorOnSurface">@color/vm_text_primary</item>
-        <item name="android:statusBarColor">@color/vm_bg</item>
-        <item name="android:navigationBarColor">@color/vm_bg</item>
+        <item name="android:statusBarColor">@color/vm_content</item>
+        <item name="android:navigationBarColor">@color/vm_content</item>
     </style>
 
     <style name="Theme.VirtualMic" parent="Base.Theme.VirtualMic" />

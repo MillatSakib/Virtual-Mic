@@ -13,14 +13,13 @@ import android.util.Log;
 import java.util.Arrays;
 
 /**
- * Low-latency, zero-GC-churn AudioRecord capture loop running at URGENT_AUDIO thread priority.
- * Uses a tiny pre-allocated ring pool of frame buffers (8 slots) so Socket.IO's async writer
- * never races against the next AudioRecord.read() while keeping memory footprint minimal.
+ * Low-latency AudioRecord capture loop running at URGENT_AUDIO thread priority.
+ * Emits immutable frame snapshots so Socket.IO's async writer can never race against
+ * the next AudioRecord.read() during network stalls.
  */
 public final class AudioCaptureEngine {
     private static final String TAG = "AudioCaptureEngine";
     private static final int FRAME_MS = 20;
-    private static final int POOL_SIZE = 8;
 
     public interface Listener {
         void onAudioFrame(byte[] frame, float rmsLevel);
@@ -141,16 +140,12 @@ public final class AudioCaptureEngine {
             return;
         }
 
-        final byte[][] pool = new byte[POOL_SIZE][AudioFrameProtocol.HEADER_SIZE + frameBytes];
+        final byte[] frame = new byte[AudioFrameProtocol.HEADER_SIZE + frameBytes];
         final byte[] silencePayload = new byte[frameBytes];
-        int poolIdx = 0;
         int seq = 0;
         float smoothedRms = 0f;
 
         while (running) {
-            byte[] frame = pool[poolIdx];
-            poolIdx = (poolIdx + 1) & (POOL_SIZE - 1);
-
             int readTotal = 0;
             while (running && readTotal < frameBytes) {
                 int r = audioRecord.read(
@@ -160,6 +155,8 @@ public final class AudioCaptureEngine {
                 );
                 if (r > 0) {
                     readTotal += r;
+                } else if (r == 0) {
+                    continue;
                 } else if (r == AudioRecord.ERROR_INVALID_OPERATION
                         || r == AudioRecord.ERROR_BAD_VALUE
                         || r == AudioRecord.ERROR_DEAD_OBJECT) {
@@ -196,7 +193,9 @@ public final class AudioCaptureEngine {
                     System.currentTimeMillis()
             );
 
-            listener.onAudioFrame(frame, smoothedRms);
+            // Pass an immutable snapshot so Socket.IO's async writer can never race with
+            // the next AudioRecord.read() during network stalls (>160 ms).
+            listener.onAudioFrame(Arrays.copyOf(frame, frame.length), smoothedRms);
         }
 
         Arrays.fill(silencePayload, (byte) 0);

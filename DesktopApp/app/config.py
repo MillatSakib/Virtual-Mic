@@ -50,7 +50,7 @@ class AppConfig:
     device_name: str = field(default_factory=default_device_name)
     backend: str = "auto"  # "auto" | "pipewire" | "pulse" | "windows"
     windows_output_device: str = ""
-    jitter_target_ms: int = 60
+    jitter_target_ms: int = 120
     gain_percent: int = 100
     noise_gate_enabled: bool = False
     noise_gate_threshold: float = 0.012

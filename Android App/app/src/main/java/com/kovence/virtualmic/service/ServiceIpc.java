@@ -9,6 +9,7 @@ public final class ServiceIpc {
     public static final int MSG_UNREGISTER_CLIENT = 2;
     public static final int MSG_REQUEST_STOP = 3;
     public static final int MSG_STATE_UPDATE = 10;
+    public static final int MSG_RMS_UPDATE = 11;
 
     public static final String KEY_STREAMING = "streaming";
     public static final String KEY_CONNECTED = "connected";

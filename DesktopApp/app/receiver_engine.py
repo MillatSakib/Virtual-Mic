@@ -186,7 +186,7 @@ class ReceiverEngine:
         self.dsp.noise_gate_enabled = self.cfg.noise_gate_enabled
 
     def set_jitter_target_ms(self, target_ms: int) -> None:
-        self.cfg.jitter_target_ms = max(20, min(200, int(target_ms)))
+        self.cfg.jitter_target_ms = max(40, min(260, int(target_ms)))
         self.jitter.set_target_ms(self.cfg.jitter_target_ms)
 
     def _on_connected(self, connected: bool) -> None:
@@ -300,7 +300,9 @@ class ReceiverEngine:
         next_tick = time.monotonic()
 
         while not self._stop_event.is_set():
-            sr = self._sample_rate
+            with self._state_lock:
+                sr = self._sample_rate
+                backend = self._backend
             frame_bytes = int(sr * frame_duration_s) * 2  # mono s16le
 
             if self._streaming:
@@ -325,17 +327,29 @@ class ReceiverEngine:
                 self._vu_level = 0.0
                 self._vu_window_peak = 0.0
 
-            backend = self._backend
-            if backend is not None and backend.is_running():
+            # Skip write if sample rate switched mid-frame (avoids 3x pitch glitch)
+            if backend is not None and backend.is_running() and self._sample_rate == sr:
                 backend.write_pcm(processed)
 
             next_tick += frame_duration_s
             sleep_for = next_tick - time.monotonic()
             if sleep_for > 0:
-                self._stop_event.wait(sleep_for)
+                # Use time.sleep (monotonic/relative) instead of Event.wait() because CPython's
+                # sem_timedwait() uses CLOCK_REALTIME and freezes for hours on backward NTP jumps!
+                time.sleep(min(sleep_for, frame_duration_s))
             elif sleep_for < -0.100:
                 # Resync clock if OS suspended the thread
                 next_tick = time.monotonic()
+
+    def _wait_stop_monotonic(self, seconds: float) -> bool:
+        """Monotonic interruptible sleep immune to CLOCK_REALTIME/NTP backward jumps."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+        return True
 
     def _stats_loop(self) -> None:
         # 55ms (~18Hz) while visible & streaming for buttery meter feed;
@@ -347,7 +361,7 @@ class ReceiverEngine:
                 interval = 0.055
             else:
                 interval = 0.30
-            if self._stop_event.wait(interval):
+            if self._wait_stop_monotonic(interval):
                 break
             self._emit_snapshot()
 

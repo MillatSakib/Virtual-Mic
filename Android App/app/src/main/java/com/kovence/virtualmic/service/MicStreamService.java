@@ -349,9 +349,9 @@ public final class MicStreamService extends Service {
                     sc.emitAudioFrame(frame);
                 }
                 long now = SystemClock.uptimeMillis();
-                if (now - lastUiPushMs >= 45 && !clients.isEmpty()) {
+                if (now - lastUiPushMs >= 33 && !clients.isEmpty()) {
                     lastUiPushMs = now;
-                    pushStateToClients();
+                    pushRmsToClients();
                 }
             }
 
@@ -610,6 +610,20 @@ public final class MicStreamService extends Service {
                 NotificationHelper.NOTIF_ID_LIVE,
                 NotificationHelper.buildLiveNotification(this, title, content)
         );
+    }
+
+    private void pushRmsToClients() {
+        if (clients.isEmpty()) return;
+        int rmsBits = Float.floatToRawIntBits(lastRms);
+        int currentRtt = rttMs;
+        for (Messenger client : clients) {
+            Message msg = Message.obtain(null, ServiceIpc.MSG_RMS_UPDATE, rmsBits, currentRtt);
+            try {
+                client.send(msg);
+            } catch (RemoteException dead) {
+                clients.remove(client);
+            }
+        }
     }
 
     private void pushStateToClients() {

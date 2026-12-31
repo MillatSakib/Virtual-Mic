@@ -6,12 +6,14 @@ Install VB-CABLE on Windows, select "CABLE Input" here, and choose "CABLE Output
 as your microphone in Discord / Zoom / Chrome / OBS.
 
 Features:
-- Prefers WASAPI host API (low latency, reliable shared mode) and deduplicates
-  MME / DirectSound / WDM-KS duplicates in list_output_devices().
-- Auto-falls back to the device's default sample rate (e.g. 48000 Hz) with fast
-  linear PCM resampling if the driver rejects 16000 Hz directly.
-- Attempts a controlled single reopen recovery if VB-CABLE is reconfigured or
-  Windows wakes from sleep.
+- Callback-driven ring buffer (eliminates double-clock fighting & Windows 15.6ms timer
+  jitter — works smoothly on both bare-metal PCs and VirtualBox VMs).
+- Uses Windows Shared Mode default sample rate & stereo L=R duplication first for
+  glitch-free VB-CABLE / WASAPI playback with generous 100ms latency buffering.
+- Sample-continuous linear resampler (no 50 Hz chunk-boundary clicks/buzzing).
+- Strict sample/channel byte alignment on ring-buffer trimming so int16 audio can
+  never corrupt into static noise.
+- Controlled single reopen recovery if the audio device resets or wakes from sleep.
 """
 
 from __future__ import annotations
@@ -32,29 +34,82 @@ _AUTO_KEYWORDS = ("cable input", "virtual audio cable", "voicemeeter input")
 
 
 def _resample_pcm16_mono(pcm_bytes: bytes, src_rate: int, dst_rate: int) -> bytes:
-    if not pcm_bytes or src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0:
-        return pcm_bytes
+    """Stateless linear PCM16 mono resampler (kept for compatibility & tests)."""
+    out, _ = _resample_pcm16_mono_continuous(pcm_bytes, src_rate, dst_rate, None)
+    return out
+
+
+def _resample_pcm16_mono_continuous(
+    pcm_bytes: bytes,
+    src_rate: int,
+    dst_rate: int,
+    prev_sample: float | None = None,
+) -> tuple[bytes, float | None]:
+    """
+    Chunk-boundary-continuous linear PCM16 mono resampler.
+    Carries the last input sample across chunks to eliminate 50 Hz clicks/buzzing.
+    """
+    if not pcm_bytes:
+        return b"", prev_sample
     aligned = (len(pcm_bytes) // 2) * 2
     if aligned == 0:
-        return b""
+        return b"", prev_sample
     samples = np.frombuffer(pcm_bytes[:aligned], dtype="<i2").astype(np.float32)
+    last_val = float(samples[-1])
+    if src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0:
+        return pcm_bytes[:aligned], last_val
+
     dst_len = max(1, int(round(samples.size * (float(dst_rate) / float(src_rate)))))
-    x_old = np.linspace(0.0, 1.0, samples.size, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, dst_len, endpoint=False)
-    resampled = np.interp(x_new, x_old, samples)
-    return np.clip(resampled, -32768.0, 32767.0).astype("<i2").tobytes()
+    if prev_sample is None:
+        x_old = np.linspace(0.0, 1.0, samples.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, dst_len, endpoint=False)
+        resampled = np.interp(x_new, x_old, samples)
+    else:
+        ext = np.concatenate(([prev_sample], samples))
+        # Map output instants smoothly between previous chunk's tail (-1) and current chunk [0..N-1]
+        ratio = float(src_rate) / float(dst_rate)
+        pos = (np.arange(dst_len, dtype=np.float32) + 0.5) * ratio - 0.5 + 1.0
+        pos = np.clip(pos, 0.0, float(ext.size - 1))
+        idx0 = np.floor(pos).astype(np.int32)
+        idx1 = np.minimum(idx0 + 1, ext.size - 1)
+        frac = pos - idx0
+        resampled = ext[idx0] * (1.0 - frac) + ext[idx1] * frac
+
+    out = np.clip(resampled, -32768.0, 32767.0).astype("<i2").tobytes()
+    return out, last_val
+
+
+def _mono_to_channels(pcm_mono_s16: bytes, channels: int) -> bytes:
+    """Duplicate mono int16 PCM cleanly across N output channels (e.g. L=R for stereo VB-CABLE)."""
+    if channels <= 1 or not pcm_mono_s16:
+        return pcm_mono_s16
+    aligned = (len(pcm_mono_s16) // 2) * 2
+    if aligned == 0:
+        return b""
+    mono = np.frombuffer(pcm_mono_s16[:aligned], dtype="<i2")
+    return np.repeat(mono[:, None], channels, axis=1).tobytes()
 
 
 class WindowsWasapiBackend(VirtualMicBackend):
     name = "windows"
 
+    _STREAM_LATENCY_SEC = 0.12
+    _PREBUFFER_MS = 100
+    _MAX_BUFFER_MS = 320
+
     def __init__(self, output_device_name: str = ""):
         self._output_device_name = output_device_name
         self._stream = None
         self._input_sample_rate = 16000
-        self._stream_sample_rate = 16000
+        self._stream_sample_rate = 48000
+        self._channels = 2
         self._device_index: int | None = None
         self._lock = threading.Lock()
+        self._buf_lock = threading.Lock()
+        self._ring = bytearray()
+        self._primed = False
+        self._last_sample_out = 0
+        self._prev_resample_sample: float | None = None
         self._running = False
         self._write_errors = 0
         self._reopen_attempted = False
@@ -102,52 +157,127 @@ class WindowsWasapiBackend(VirtualMicBackend):
         except Exception:
             return []
 
-    def _resolve_device(self, sd) -> tuple[int, dict] | None:
+    def _resolve_device_candidates(self, sd) -> list[tuple[int, dict]]:
+        """Return matching devices ranked across host APIs (WASAPI -> DirectSound -> MME)."""
         ranked = self._ranked_output_devices(sd)
         target = (self._output_device_name or "").strip().lower()
         if target:
-            for idx, d, _api in ranked:
-                if target in str(d.get("name", "")).lower():
-                    return idx, d
+            matches = [(idx, d) for idx, d, _api in ranked if target in str(d.get("name", "")).lower()]
+            if matches:
+                return matches
         for keyword in _AUTO_KEYWORDS:
-            for idx, d, _api in ranked:
-                if keyword in str(d.get("name", "")).lower():
-                    self._output_device_name = str(d.get("name", ""))
-                    return idx, d
-        return None
+            matches = [(idx, d) for idx, d, _api in ranked if keyword in str(d.get("name", "")).lower()]
+            if matches:
+                self._output_device_name = str(matches[0][1].get("name", ""))
+                return matches
+        return []
+
+    def _resolve_device(self, sd) -> tuple[int, dict] | None:
+        cands = self._resolve_device_candidates(sd)
+        return cands[0] if cands else None
+
+    def _audio_callback(self, outdata, frames: int, _time_info, _status) -> None:
+        """Real-time PortAudio pull callback — drains aligned frames smoothly on hardware clock."""
+        ch = self._channels
+        frame_bytes = ch * 2
+        need = frames * frame_bytes
+        if need <= 0:
+            return
+
+        with self._buf_lock:
+            avail = len(self._ring)
+            if not self._primed or avail < frame_bytes:
+                if avail == 0:
+                    self._primed = False
+                out = self._fade_silence_locked(need, ch)
+            elif avail >= need:
+                out = bytes(self._ring[:need])
+                del self._ring[:need]
+                if need >= 2:
+                    self._last_sample_out = int.from_bytes(out[-2:], "little", signed=True)
+            else:
+                usable = (avail // frame_bytes) * frame_bytes
+                out = bytes(self._ring[:usable]) + bytes(need - usable)
+                del self._ring[:usable]
+                self._primed = False
+                self._last_sample_out = 0
+
+        outdata[:] = out
+
+    def _fade_silence_locked(self, need: int, channels: int) -> bytes:
+        if self._last_sample_out == 0:
+            return bytes(need)
+        frame_bytes = channels * 2
+        total_frames = need // frame_bytes
+        fade_frames = min(total_frames, 48)
+        out = bytearray(need)
+        start = self._last_sample_out
+        for i in range(fade_frames):
+            val = int(start * (1.0 - (i + 1) / fade_frames))
+            b = val.to_bytes(2, "little", signed=True)
+            base = i * frame_bytes
+            for c in range(channels):
+                out[base + c * 2 : base + c * 2 + 2] = b
+        self._last_sample_out = 0
+        return bytes(out)
 
     def _open_stream_locked(self, sd, idx: int, dev_info: dict, input_sr: int) -> None:
-        candidates = [int(input_sr)]
+        # Prefer Windows Shared Mode default_samplerate first (avoids kernel resampler distortion)
+        candidates: list[int] = []
         default_sr = int(round(float(dev_info.get("default_samplerate") or 0)))
-        if default_sr > 0 and default_sr not in candidates:
-            candidates.append(default_sr)
-        for fallback in (48000, 44100):
-            if fallback not in candidates:
-                candidates.append(fallback)
+        for sr in (default_sr, int(input_sr), 48000, 44100):
+            if sr > 0 and sr not in candidates:
+                candidates.append(sr)
+
+        max_ch = int(dev_info.get("max_output_channels") or 1)
+        ch_candidates = [2, 1] if max_ch >= 2 else [1]
 
         last_exc: Exception | None = None
         for sr in candidates:
+            for ch in ch_candidates:
+                try:
+                    with self._buf_lock:
+                        self._ring.clear()
+                        self._primed = False
+                        self._last_sample_out = 0
+                        self._prev_resample_sample = None
+                        self._channels = ch
+                    stream = sd.RawOutputStream(
+                        samplerate=sr,
+                        blocksize=0,  # Let PortAudio/WASAPI pick optimal native buffer size
+                        channels=ch,
+                        dtype="int16",
+                        device=idx,
+                        latency=self._STREAM_LATENCY_SEC,
+                        callback=self._audio_callback,
+                    )
+                    stream.start()
+                    self._stream = stream
+                    self._device_index = idx
+                    self._input_sample_rate = int(input_sr)
+                    self._stream_sample_rate = sr
+                    self._running = True
+                    self._write_errors = 0
+                    return
+                except Exception as exc:
+                    last_exc = exc
+
+        raise RuntimeError(f"Could not open Windows audio device '{self._output_device_name}': {last_exc}")
+
+    def _open_with_fallback_locked(self, sd, input_sr: int) -> None:
+        candidates = self._resolve_device_candidates(sd)
+        if not candidates:
+            raise RuntimeError(
+                "No virtual audio cable found. Install VB-CABLE (vb-audio.com/Cable) "
+                "and select 'CABLE Input' in Settings (use 'CABLE Output' as your mic)."
+            )
+        last_exc: Exception | None = None
+        for idx, dev_info in candidates:
             try:
-                blocksize = max(128, int(sr * 0.020))  # 20 ms chunks
-                stream = sd.RawOutputStream(
-                    samplerate=sr,
-                    blocksize=blocksize,
-                    channels=1,
-                    dtype="int16",
-                    device=idx,
-                    latency="low",
-                )
-                stream.start()
-                self._stream = stream
-                self._device_index = idx
-                self._input_sample_rate = int(input_sr)
-                self._stream_sample_rate = sr
-                self._running = True
-                self._write_errors = 0
+                self._open_stream_locked(sd, idx, dev_info, int(input_sr))
                 return
             except Exception as exc:
                 last_exc = exc
-
         raise RuntimeError(f"Could not open Windows audio device '{self._output_device_name}': {last_exc}")
 
     def start(self, sample_rate: int = 16000) -> None:
@@ -161,14 +291,7 @@ class WindowsWasapiBackend(VirtualMicBackend):
         with self._lock:
             self._stop_locked()
             self._reopen_attempted = False
-            resolved = self._resolve_device(sd)
-            if resolved is None:
-                raise RuntimeError(
-                    "No virtual audio cable found. Install VB-CABLE (vb-audio.com/Cable) "
-                    "and select 'CABLE Input' in Settings (use 'CABLE Output' as your mic)."
-                )
-            idx, dev_info = resolved
-            self._open_stream_locked(sd, idx, dev_info, int(sample_rate))
+            self._open_with_fallback_locked(sd, int(sample_rate))
 
     def write_pcm(self, pcm_s16le_mono: bytes) -> None:
         if not pcm_s16le_mono:
@@ -176,31 +299,47 @@ class WindowsWasapiBackend(VirtualMicBackend):
         with self._lock:
             if not self._running or self._stream is None:
                 return
-            payload = _resample_pcm16_mono(
-                pcm_s16le_mono,
-                self._input_sample_rate,
-                self._stream_sample_rate,
-            )
-            if not payload:
-                return
-            try:
-                self._stream.write(payload)
-                self._write_errors = 0
-                self._reopen_attempted = False
-            except Exception:
+            # Reopen cleanly if WASAPI/VirtualBox stopped the stream underneath us
+            if hasattr(self._stream, "active") and not self._stream.active:
                 self._write_errors += 1
                 if self._write_errors >= 5 and not self._reopen_attempted:
                     self._reopen_attempted = True
                     self._try_reopen_locked()
+                return
+
+            resampled, self._prev_resample_sample = _resample_pcm16_mono_continuous(
+                pcm_s16le_mono,
+                self._input_sample_rate,
+                self._stream_sample_rate,
+                self._prev_resample_sample,
+            )
+            payload = _mono_to_channels(resampled, self._channels)
+            if not payload:
+                return
+
+            frame_bytes = self._channels * 2
+            bytes_per_ms = (self._stream_sample_rate * frame_bytes) / 1000.0
+            prime_bytes = int(self._PREBUFFER_MS * bytes_per_ms)
+            max_bytes = int(self._MAX_BUFFER_MS * bytes_per_ms)
+
+            with self._buf_lock:
+                self._ring.extend(payload)
+                if len(self._ring) > max_bytes:
+                    excess = len(self._ring) - max_bytes
+                    drop = (excess // frame_bytes) * frame_bytes
+                    if drop > 0:
+                        del self._ring[:drop]
+                if not self._primed and len(self._ring) >= prime_bytes:
+                    self._primed = True
+            self._write_errors = 0
+            self._reopen_attempted = False
 
     def _try_reopen_locked(self) -> None:
         try:
             import sounddevice as sd
             sr = self._input_sample_rate
             self._stop_locked()
-            resolved = self._resolve_device(sd)
-            if resolved is not None:
-                self._open_stream_locked(sd, resolved[0], resolved[1], sr)
+            self._open_with_fallback_locked(sd, sr)
         except Exception:
             self._running = False
 
@@ -217,6 +356,11 @@ class WindowsWasapiBackend(VirtualMicBackend):
             except Exception:
                 pass
             self._stream = None
+        with self._buf_lock:
+            self._ring.clear()
+            self._primed = False
+            self._last_sample_out = 0
+            self._prev_resample_sample = None
 
     def is_running(self) -> bool:
         with self._lock:

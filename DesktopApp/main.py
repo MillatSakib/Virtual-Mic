@@ -48,6 +48,8 @@ def main() -> int:
     global _QT_ARGV
     _QT_ARGV = list(sys.argv)
     app = QApplication(_QT_ARGV)
+    # Fusion style prevents native GTK/system white popup backgrounds on dark QComboBox menus
+    app.setStyle("Fusion")
     app.setApplicationName("Virtual Mic")
     if not is_windows:
         # Matches virtualmic.desktop on Wayland (app_id) while applicationName matches StartupWMClass on XWayland

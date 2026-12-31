@@ -27,9 +27,9 @@ class JitterStats:
 
 
 class AdaptiveJitterBuffer:
-    def __init__(self, target_ms: int = 60, max_ms: int = 240, sample_rate: int = 16000):
+    def __init__(self, target_ms: int = 120, max_ms: int = 360, sample_rate: int = 16000):
         self._lock = threading.Lock()
-        self._target_ms = max(20, min(200, int(target_ms)))
+        self._target_ms = max(20, min(260, int(target_ms)))
         self._max_ms = max(self._target_ms * 2, int(max_ms))
         self._sample_rate = sample_rate
         self._queue: deque[bytes] = deque()
@@ -55,8 +55,8 @@ class AdaptiveJitterBuffer:
 
     def set_target_ms(self, target_ms: int) -> None:
         with self._lock:
-            self._target_ms = max(20, min(200, int(target_ms)))
-            self._max_ms = max(self._target_ms * 3, 240)
+            self._target_ms = max(20, min(260, int(target_ms)))
+            self._max_ms = max(self._target_ms + 180, 360)
 
     def reset(self) -> None:
         with self._lock:
