@@ -2043,13 +2043,17 @@ class MainWindow(QMainWindow):
         if snap.jitter:
             rx = snap.jitter.received_frames
             drp = snap.jitter.dropped_late_frames
+            gaps = snap.jitter.seq_gaps
             total = rx + drp
             drop_pct = (drp / total * 100.0) if total > 0 else 0.0
-            buf_pct = int(min(100, round((snap.jitter.buffered_ms / max(1, snap.jitter.target_ms)) * 100)))
+            buf_ms = snap.jitter.buffered_ms
+            tgt_ms = max(1, snap.jitter.target_ms)
+            ext_ms = snap.jitter.backend_buffered_ms
+            buf_pct = int(min(100, round((buf_ms / max(tgt_ms, 1)) * 100)))
 
             updates = {
                 "rtt": f"{snap.rtt_ms} ms" if snap.connected else "-- ms",
-                "buffer": f"{snap.jitter.buffered_ms:.0f}/{snap.jitter.target_ms} ms",
+                "buffer": f"{buf_ms:.0f}/{snap.jitter.target_ms} ms",
                 "frames": f"{rx:,}",
                 "dropped": f"{drp:,}",
                 "mobiles": str(snap.mobile_count),
@@ -2061,6 +2065,26 @@ class MainWindow(QMainWindow):
                     self._diag_labels[key].setText(val)
 
             self.buf_fill_bar.setValue(buf_pct)
+            if buf_ms > tgt_ms * 2.1:
+                bar_col = PALETTE["error"]
+            elif buf_ms > tgt_ms * 1.45:
+                bar_col = PALETTE["warning"]
+            else:
+                bar_col = PALETTE["primary"]
+            if getattr(self, "_last_buf_bar_col", None) != bar_col:
+                self._last_buf_bar_col = bar_col
+                self.buf_fill_bar.setStyleSheet(
+                    f"QProgressBar#ThinBar::chunk {{ background-color: {bar_col}; border-radius: 3px; }}"
+                )
+            self._diag_labels["buffer"].setToolTip(
+                f"Jitter buffer: {buf_ms:.0f} ms (target {snap.jitter.target_ms} ms, cap {snap.jitter.max_ms} ms)\n"
+                f"Backend cushion: {ext_ms:.0f} ms\n"
+                f"Drift ratio: {snap.jitter.drift_ratio:.3f}x\n"
+                f"Seq gaps (net): {gaps} | Underruns: {snap.jitter.underrun_frames}"
+            )
+            self._dropped_card.setToolTip(
+                f"Buffer overflow drops: {drp}\nNetwork sequence gaps: {gaps}\nUnderruns: {snap.jitter.underrun_frames}"
+            )
 
             if not snap.connected:
                 self._diag_sub_rtt.setText("Offline")

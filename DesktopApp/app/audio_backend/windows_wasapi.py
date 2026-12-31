@@ -6,19 +6,20 @@ Install VB-CABLE on Windows, select "CABLE Input" here, and choose "CABLE Output
 as your microphone in Discord / Zoom / Chrome / OBS.
 
 Features:
-- Callback-driven ring buffer (eliminates double-clock fighting & Windows 15.6ms timer
-  jitter — works smoothly on both bare-metal PCs and VirtualBox VMs).
-- Uses Windows Shared Mode default sample rate & stereo L=R duplication first for
-  glitch-free VB-CABLE / WASAPI playback with generous 100ms latency buffering.
+- Callback-driven low-latency ring buffer (40 ms prebuffer, 50 ms target cushion,
+  140 ms hard cap — eliminates double-buffering bloat when paired with the adaptive
+  jitter buffer while staying smooth on both bare-metal PCs and VirtualBox VMs).
+- Prefers Windows Shared Mode default sample rate & stereo L=R duplication first.
+- Handles truncated MME 31-char device names seamlessly across host APIs.
 - Sample-continuous linear resampler (no 50 Hz chunk-boundary clicks/buzzing).
-- Strict sample/channel byte alignment on ring-buffer trimming so int16 audio can
-  never corrupt into static noise.
-- Controlled single reopen recovery if the audio device resets or wakes from sleep.
+- Click-free fade-out on underrun (no instant 100 ms mute cliff on single hiccup).
+- Cooldown-guarded reopen recovery after Windows sleep/resume or USB replugs.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 
 import numpy as np
 
@@ -66,7 +67,6 @@ def _resample_pcm16_mono_continuous(
         resampled = np.interp(x_new, x_old, samples)
     else:
         ext = np.concatenate(([prev_sample], samples))
-        # Map output instants smoothly between previous chunk's tail (-1) and current chunk [0..N-1]
         ratio = float(src_rate) / float(dst_rate)
         pos = (np.arange(dst_len, dtype=np.float32) + 0.5) * ratio - 0.5 + 1.0
         pos = np.clip(pos, 0.0, float(ext.size - 1))
@@ -93,9 +93,11 @@ def _mono_to_channels(pcm_mono_s16: bytes, channels: int) -> bytes:
 class WindowsWasapiBackend(VirtualMicBackend):
     name = "windows"
 
-    _STREAM_LATENCY_SEC = 0.12
-    _PREBUFFER_MS = 100
-    _MAX_BUFFER_MS = 320
+    _STREAM_LATENCY_SEC = 0.08
+    _PREBUFFER_MS = 40
+    _TARGET_BUFFER_MS = 50
+    _MAX_BUFFER_MS = 140
+    _REOPEN_COOLDOWN_SEC = 2.0
 
     def __init__(self, output_device_name: str = ""):
         self._output_device_name = output_device_name
@@ -108,15 +110,36 @@ class WindowsWasapiBackend(VirtualMicBackend):
         self._buf_lock = threading.Lock()
         self._ring = bytearray()
         self._primed = False
+        self._empty_callbacks = 0
         self._last_sample_out = 0
         self._prev_resample_sample: float | None = None
         self._running = False
+        self._awaiting_reopen = False
         self._write_errors = 0
-        self._reopen_attempted = False
+        self._next_reopen_at = 0.0
 
     @property
     def virtual_device_name(self) -> str:
         return self._output_device_name or "VB-CABLE Input (select in Settings)"
+
+    def queued_ms(self) -> float:
+        with self._buf_lock:
+            frame_bytes = self._channels * 2
+            bytes_per_ms = (self._stream_sample_rate * frame_bytes) / 1000.0
+            if bytes_per_ms <= 0:
+                return 0.0
+            return len(self._ring) / bytes_per_ms
+
+    def target_buffer_ms(self) -> float:
+        return float(self._TARGET_BUFFER_MS)
+
+    def flush(self) -> None:
+        with self._buf_lock:
+            self._ring.clear()
+            self._primed = False
+            self._empty_callbacks = 0
+            self._last_sample_out = 0
+            self._prev_resample_sample = None
 
     @classmethod
     def _ranked_output_devices(cls, sd) -> list[tuple[int, dict, str]]:
@@ -162,7 +185,14 @@ class WindowsWasapiBackend(VirtualMicBackend):
         ranked = self._ranked_output_devices(sd)
         target = (self._output_device_name or "").strip().lower()
         if target:
-            matches = [(idx, d) for idx, d, _api in ranked if target in str(d.get("name", "")).lower()]
+            matches = []
+            for idx, d, _api in ranked:
+                name = str(d.get("name", "")).strip().lower()
+                if not name:
+                    continue
+                # Match both directions to handle MME 31-char truncated names vs full WASAPI names
+                if target in name or (len(name) >= 12 and name in target):
+                    matches.append((idx, d))
             if matches:
                 return matches
         for keyword in _AUTO_KEYWORDS:
@@ -187,24 +217,38 @@ class WindowsWasapiBackend(VirtualMicBackend):
         with self._buf_lock:
             avail = len(self._ring)
             if not self._primed or avail < frame_bytes:
-                if avail == 0:
+                self._empty_callbacks += 1
+                if self._empty_callbacks >= 2:
                     self._primed = False
                 out = self._fade_silence_locked(need, ch)
             elif avail >= need:
+                self._empty_callbacks = 0
                 out = bytes(self._ring[:need])
                 del self._ring[:need]
                 if need >= 2:
                     self._last_sample_out = int.from_bytes(out[-2:], "little", signed=True)
             else:
                 usable = (avail // frame_bytes) * frame_bytes
-                out = bytes(self._ring[:usable]) + bytes(need - usable)
+                tail = bytes(self._ring[:usable])
                 del self._ring[:usable]
-                self._primed = False
-                self._last_sample_out = 0
+                if usable >= 2:
+                    self._last_sample_out = int.from_bytes(tail[-2:], "little", signed=True)
+                out = tail + self._fade_silence_locked(need - usable, ch)
+                self._empty_callbacks += 1
+                if self._empty_callbacks >= 2:
+                    self._primed = False
 
-        outdata[:] = out
+        target_len = len(outdata)
+        if len(out) == target_len:
+            outdata[:] = out
+        elif len(out) > target_len:
+            outdata[:] = out[:target_len]
+        else:
+            outdata[:] = out + bytes(target_len - len(out))
 
     def _fade_silence_locked(self, need: int, channels: int) -> bytes:
+        if need <= 0:
+            return b""
         if self._last_sample_out == 0:
             return bytes(need)
         frame_bytes = channels * 2
@@ -222,7 +266,6 @@ class WindowsWasapiBackend(VirtualMicBackend):
         return bytes(out)
 
     def _open_stream_locked(self, sd, idx: int, dev_info: dict, input_sr: int) -> None:
-        # Prefer Windows Shared Mode default_samplerate first (avoids kernel resampler distortion)
         candidates: list[int] = []
         default_sr = int(round(float(dev_info.get("default_samplerate") or 0)))
         for sr in (default_sr, int(input_sr), 48000, 44100):
@@ -239,12 +282,13 @@ class WindowsWasapiBackend(VirtualMicBackend):
                     with self._buf_lock:
                         self._ring.clear()
                         self._primed = False
+                        self._empty_callbacks = 0
                         self._last_sample_out = 0
                         self._prev_resample_sample = None
                         self._channels = ch
                     stream = sd.RawOutputStream(
                         samplerate=sr,
-                        blocksize=0,  # Let PortAudio/WASAPI pick optimal native buffer size
+                        blocksize=0,
                         channels=ch,
                         dtype="int16",
                         device=idx,
@@ -257,7 +301,9 @@ class WindowsWasapiBackend(VirtualMicBackend):
                     self._input_sample_rate = int(input_sr)
                     self._stream_sample_rate = sr
                     self._running = True
+                    self._awaiting_reopen = False
                     self._write_errors = 0
+                    self._next_reopen_at = 0.0
                     return
                 except Exception as exc:
                     last_exc = exc
@@ -290,20 +336,21 @@ class WindowsWasapiBackend(VirtualMicBackend):
 
         with self._lock:
             self._stop_locked()
-            self._reopen_attempted = False
+            self._next_reopen_at = 0.0
             self._open_with_fallback_locked(sd, int(sample_rate))
 
     def write_pcm(self, pcm_s16le_mono: bytes) -> None:
         if not pcm_s16le_mono:
             return
         with self._lock:
-            if not self._running or self._stream is None:
+            if not self._running:
                 return
-            # Reopen cleanly if WASAPI/VirtualBox stopped the stream underneath us
-            if hasattr(self._stream, "active") and not self._stream.active:
+            # Cooldown-guarded reopen recovery after Windows sleep/resume or VirtualBox reset
+            if self._stream is None or (hasattr(self._stream, "active") and not self._stream.active):
                 self._write_errors += 1
-                if self._write_errors >= 5 and not self._reopen_attempted:
-                    self._reopen_attempted = True
+                now = time.monotonic()
+                if (self._stream is None or self._write_errors >= 5) and now >= self._next_reopen_at:
+                    self._next_reopen_at = now + self._REOPEN_COOLDOWN_SEC
                     self._try_reopen_locked()
                 return
 
@@ -331,8 +378,9 @@ class WindowsWasapiBackend(VirtualMicBackend):
                         del self._ring[:drop]
                 if not self._primed and len(self._ring) >= prime_bytes:
                     self._primed = True
+                    self._empty_callbacks = 0
             self._write_errors = 0
-            self._reopen_attempted = False
+            self._next_reopen_at = 0.0
 
     def _try_reopen_locked(self) -> None:
         try:
@@ -341,7 +389,9 @@ class WindowsWasapiBackend(VirtualMicBackend):
             self._stop_locked()
             self._open_with_fallback_locked(sd, sr)
         except Exception:
-            self._running = False
+            # Stay alive in retry state so next cooldown tick can recover after device wakes up
+            self._running = True
+            self._awaiting_reopen = True
 
     def stop(self) -> None:
         with self._lock:
@@ -349,6 +399,7 @@ class WindowsWasapiBackend(VirtualMicBackend):
 
     def _stop_locked(self) -> None:
         self._running = False
+        self._awaiting_reopen = False
         if self._stream is not None:
             try:
                 self._stream.stop()
@@ -359,9 +410,10 @@ class WindowsWasapiBackend(VirtualMicBackend):
         with self._buf_lock:
             self._ring.clear()
             self._primed = False
+            self._empty_callbacks = 0
             self._last_sample_out = 0
             self._prev_resample_sample = None
 
     def is_running(self) -> bool:
         with self._lock:
-            return self._running and self._stream is not None
+            return self._running and (self._stream is not None or self._awaiting_reopen)

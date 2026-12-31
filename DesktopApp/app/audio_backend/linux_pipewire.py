@@ -7,8 +7,9 @@ Discord, OBS, and Ubuntu Sound Settings WITHOUT creating a fake speaker output s
 
 Streams raw s16le mono PCM via an isolated pw-cat feeder (--target=0, node.autoconnect=false)
 explicitly linked into <source>:input_MONO via pw-link — ensuring phone audio never leaks
-to the user's speakers even momentarily. On stop() or process exit, both the feeder and the
-virtual microphone node are cleanly destroyed.
+to the user's speakers even momentarily. Uses unique feeder names on rate switches,
+non-blocking POSIX pipe writes, link retry, and restart cooldowns so PipeWire hiccups
+never stall the playout loop or spawn fork-bombs.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import select
 import shutil
 import subprocess
 import threading
@@ -44,15 +46,22 @@ def is_pipewire_available() -> bool:
 class LinuxPipeWireBackend(VirtualMicBackend):
     name = "pipewire"
 
+    _RESTART_COOLDOWN_SEC = 1.5
+    _LINK_RETRY_SEC = 1.0
+
     def __init__(self, display_name: str = "Virtual Mic (Phone)"):
         self._display_name = display_name
         self._pid = os.getpid()
         self._suffix = f"{self._pid}_{int(time.time() * 1000) % 100000}"
         self._source_node_name = f"virtualmic_source_{self._suffix}"
-        self._feeder_node_name = f"virtualmic_feeder_{self._suffix}"
+        self._feeder_gen = 0
+        self._feeder_node_name = f"virtualmic_feeder_{self._suffix}_0"
         self._source_node_id: int | None = None
         self._player_proc: subprocess.Popen | None = None
         self._sample_rate = 16000
+        self._linked = False
+        self._next_restart_at = 0.0
+        self._next_link_try_at = 0.0
         self._lock = threading.Lock()
         self._running = False
         atexit.register(self.stop)
@@ -68,14 +77,14 @@ class LinuxPipeWireBackend(VirtualMicBackend):
     def start(self, sample_rate: int = 16000) -> None:
         with self._lock:
             new_rate = int(sample_rate)
-            # Fast path: keep existing PipeWire virtual mic node alive when switching sample rate!
-            # Only recycle the lightweight pw-cat feeder stream so apps never lose the mic device.
+            # Fast path: keep existing PipeWire virtual mic node alive when switching sample rate
             if self._source_node_id is not None and self._node_exists(self._source_node_id):
                 if new_rate == self._sample_rate and self._player_proc is not None and self._player_proc.poll() is None:
                     self._running = True
                     return
                 self._terminate_proc(self._player_proc)
                 self._player_proc = None
+                self._linked = False
                 self._sample_rate = new_rate
                 self._start_player_locked(self._sample_rate)
                 self._running = True
@@ -155,7 +164,6 @@ class LinuxPipeWireBackend(VirtualMicBackend):
             if len(parts) >= 3 and parts[2].isdigit():
                 owner_pid = int(parts[2])
 
-            # Keep only nodes owned by a different, currently alive Virtual Mic process
             if owner_pid != self._pid and self._is_owner_alive(owner_pid):
                 continue
 
@@ -203,7 +211,37 @@ class LinuxPipeWireBackend(VirtualMicBackend):
             time.sleep(0.06)
         return None
 
+    def _try_link_feeder_locked(self) -> bool:
+        feeder_port = f"{self._feeder_node_name}:output_MONO"
+        target_port = f"{self._source_node_name}:input_MONO"
+        try:
+            out_ports = subprocess.check_output(
+                ["pw-link", "-o"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+            )
+            if feeder_port in out_ports:
+                link_res = subprocess.run(
+                    ["pw-link", feeder_port, target_port],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
+                if link_res.returncode == 0:
+                    self._linked = True
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _start_player_locked(self, sample_rate: int) -> None:
+        # Increment generation so recycled pw-cat never collides with exiting feeder node name
+        self._feeder_gen += 1
+        self._feeder_node_name = f"virtualmic_feeder_{self._suffix}_{self._feeder_gen}"
+        self._linked = False
+
         self._player_proc = subprocess.Popen(
             [
                 "pw-cat",
@@ -227,51 +265,55 @@ class LinuxPipeWireBackend(VirtualMicBackend):
             start_new_session=True,
         )
 
-        # Wait briefly for feeder port and link it straight into <source>:input_MONO
-        feeder_port = f"{self._feeder_node_name}:output_MONO"
-        target_port = f"{self._source_node_name}:input_MONO"
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if self._player_proc.poll() is not None:
                 break
-            try:
-                out_ports = subprocess.check_output(
-                    ["pw-link", "-o"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=1.0,
-                )
-                if feeder_port in out_ports:
-                    link_res = subprocess.run(
-                        ["pw-link", feeder_port, target_port],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.5,
-                        check=False,
-                    )
-                    if link_res.returncode == 0:
-                        return
-            except Exception:
-                pass
+            if self._try_link_feeder_locked():
+                return
             time.sleep(0.05)
+        self._next_link_try_at = time.monotonic() + self._LINK_RETRY_SEC
 
     def write_pcm(self, pcm_s16le_mono: bytes) -> None:
         if not pcm_s16le_mono:
             return
         with self._lock:
-            if not self._running or not self._player_proc or not self._player_proc.stdin:
+            if not self._running:
                 return
-            if self._player_proc.poll() is not None:
-                self._start_player_locked(self._sample_rate)
-            try:
-                self._player_proc.stdin.write(pcm_s16le_mono)
-            except (BrokenPipeError, OSError):
-                self._terminate_proc(self._player_proc)
-                self._player_proc = None
+            now = time.monotonic()
+            if self._player_proc is None or self._player_proc.poll() is not None:
+                if now < self._next_restart_at:
+                    return
+                self._next_restart_at = now + self._RESTART_COOLDOWN_SEC
                 try:
                     self._start_player_locked(self._sample_rate)
                 except Exception:
-                    pass
+                    return
+            if not self._linked and now >= self._next_link_try_at:
+                self._next_link_try_at = now + self._LINK_RETRY_SEC
+                self._try_link_feeder_locked()
+
+            proc = self._player_proc
+            if not proc or not proc.stdin:
+                return
+            try:
+                fd = proc.stdin.fileno()
+                # Non-blocking guard: skip write instead of freezing the playout loop if
+                # PipeWire momentarily suspends or its 64KB pipe fills up.
+                _, writable, _ = select.select([], [fd], [], 0.010)
+                if not writable:
+                    return
+                view = memoryview(pcm_s16le_mono)
+                written = os.write(fd, view)
+                if 0 < written < len(view):
+                    _, w2, _ = select.select([], [fd], [], 0.005)
+                    if w2:
+                        os.write(fd, view[written:])
+            except (BrokenPipeError, OSError, ValueError):
+                self._terminate_proc(self._player_proc)
+                self._player_proc = None
+                self._linked = False
+                self._next_restart_at = time.monotonic() + self._RESTART_COOLDOWN_SEC
 
     def stop(self) -> None:
         with self._lock:
@@ -279,6 +321,7 @@ class LinuxPipeWireBackend(VirtualMicBackend):
 
     def _stop_locked(self) -> None:
         self._running = False
+        self._linked = False
         self._terminate_proc(self._player_proc)
         self._player_proc = None
 

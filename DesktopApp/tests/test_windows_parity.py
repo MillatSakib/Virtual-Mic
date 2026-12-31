@@ -106,13 +106,13 @@ def test_windows_backend_dedup_wasapi_and_resample():
         backend = WindowsWasapiBackend()
         backend.start(sample_rate=16000)
         assert backend.is_running() is True
-        # Prefers default_samplerate (48000 Hz), stereo (2 ch) L=R, and 120ms VM-safe latency
-        assert opened == [(48000, 2, 0.12)]
+        # Prefers default_samplerate (48000 Hz), stereo (2 ch) L=R, and 80ms low-latency VM-safe stream
+        assert opened == [(48000, 2, 0.08)]
         assert backend.virtual_device_name == "CABLE Input (VB-Audio)"
 
-        # Push 6 x 20ms @ 16 kHz (120ms > 100ms prebuffer) and pull via real-time callback
+        # Push 3 x 20ms @ 16 kHz (60ms > 40ms prebuffer) and pull via real-time callback
         pcm_16k = np.full(320, 1000, dtype="<i2").tobytes()
-        for _ in range(6):
+        for _ in range(3):
             backend.write_pcm(pcm_16k)
 
         outbuf = bytearray(960 * 2 * 2)  # 20ms @ 48kHz stereo int16

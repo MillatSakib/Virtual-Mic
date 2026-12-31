@@ -42,8 +42,15 @@ class AudioProcessor:
         if not pcm_bytes:
             return b"", 0.0
 
+        # Ensure strict int16 sample alignment even if an upstream caller passes odd bytes
+        aligned = (len(pcm_bytes) // 2) * 2
+        if aligned == 0:
+            return b"", 0.0
+        if aligned != len(pcm_bytes):
+            pcm_bytes = pcm_bytes[:aligned]
+
         if self.muted or self.gain_percent == 0:
-            return bytes(len(pcm_bytes)), 0.0
+            return bytes(aligned), 0.0
 
         # Fast path: skip float32 output re-encoding when gain=100% and noise gate is OFF
         if self.gain_percent == 100 and not self.noise_gate_enabled:

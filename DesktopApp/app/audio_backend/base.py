@@ -24,6 +24,17 @@ class VirtualMicBackend(ABC):
     def is_running(self) -> bool:
         """Return True if the backend pipeline is active."""
 
+    def flush(self) -> None:
+        """Discard any stale buffered audio immediately (no-op for unbuffered backends)."""
+
+    def queued_ms(self) -> float:
+        """Return milliseconds of audio currently queued inside this backend."""
+        return 0.0
+
+    def target_buffer_ms(self) -> float:
+        """Return nominal steady-state cushion expected inside this backend."""
+        return 0.0
+
     @property
     def virtual_device_name(self) -> str:
         return "Virtual Mic (Phone)"

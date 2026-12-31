@@ -51,6 +51,7 @@ class DesktopSocketClient:
         self._lock = threading.Lock()
         self._refresh_in_flight = False
         self._last_rx_monotonic = 0.0
+        self._mono_origin = time.monotonic()
         self._net_sig: tuple[str, str] = ("", "")
         self._last_host_ip = ""
 
@@ -203,7 +204,8 @@ class DesktopSocketClient:
             if isinstance(data, dict):
                 sent = data.get("clientTimeMs")
                 if isinstance(sent, (int, float)):
-                    rtt = max(0, int(time.time() * 1000 - sent))
+                    now_ms = int((time.monotonic() - self._mono_origin) * 1000)
+                    rtt = max(0, now_ms - int(sent))
                     self.on_rtt_ms(rtt)
 
         with self._lock:
@@ -277,7 +279,8 @@ class DesktopSocketClient:
 
                     if now >= next_ping_at:
                         try:
-                            sio.emit("ping:rtt", {"clientTimeMs": int(time.time() * 1000)})
+                            mono_ms = int((time.monotonic() - self._mono_origin) * 1000)
+                            sio.emit("ping:rtt", {"clientTimeMs": mono_ms})
                         except Exception:
                             self.on_connected(False)
                             self._detach_and_close_async(self._take_current_sio())
